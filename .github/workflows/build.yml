@@ -1,0 +1,19 @@
+name: Build ToneClone (Windows)
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build
+      - run: cmake --build build --config Release
+      - name: Add AI runtime and model
+        run: |
+          $res = "build/ToneClone_artefacts/Release/VST3/ToneClone.vst3/Contents/Resources"
+          New-Item -ItemType Directory -Force $res
+          Copy-Item build/_deps/ort-src/lib/onnxruntime.dll $res
+          curl.exe -fL -o "$res/htdemucs_6s_fp16weights.onnx" https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ToneClone-VST3
+          path: build/ToneClone_artefacts/Release/VST3/
