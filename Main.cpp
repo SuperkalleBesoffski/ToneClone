@@ -319,10 +319,11 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         if (refG.empty()) r << "Kein Song analysiert. ";
         else r << "Song analysiert. ";
         const int n = captured.load();
-        r << "DI: " << juce::String (n / juce::jmax (1, (int) diRate)) << " s, ";
+        const int secs = n / juce::jmax (1, (int) diRate);
+        r << "DI: " << juce::String (secs) << " s, ";
         double e = 0; int cnt = 0;
         for (int i = 0; i < n; ++i) if (std::abs (di[i]) > 0.005f) { e += di[i] * di[i]; ++cnt; }
-        r << "Pegel " << juce::String (cnt, 0) << " Werte";
+        r << "Pegel " << juce::String (cnt) << " Werte";
         if (cnt < N) r << " -> zu leise. Eingang aufdrehen.";
         else r << " -> reicht.";
         return r;
