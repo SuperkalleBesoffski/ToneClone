@@ -214,7 +214,7 @@ static void shapeOnGrid (const std::vector<float>& hz, bool shelf, float freq, f
 // frequency grid shared by eq and bandGain: 90 Hz .. 7 kHz
 static double bandHz (int i) { return 90.0 * std::pow (7000.0 / 90.0, i / 23.0); }
 
-struct EqBand { float type = 1; float freq = 500; float q = 0.9f; float gain = 0; bool autoGain = false; };  // type 0 = shelf, 1 = bell
+struct EqBand { float type = 1; float freq = 500; float q = 0.9f; float gain = 0; bool autoGain = false; float clone = 0; };  // type 0 = shelf, 1 = bell
 
 // what one band does to the analysis grid, in dB, at full gain
 static void eqBandShape (const EqBand& b, double sr, std::vector<float>& out)
@@ -228,17 +228,11 @@ static void eqBandShape (const EqBand& b, double sr, std::vector<float>& out)
         out[i] = (float) juce::Decibels::gainToDecibels (co.getMagnitudeForFrequency (bandHz (i), sr));
 }
 
-// gain of a band with the automatic first guess applied: 4 dB per analysis band
-static float bandGain (const EqBand& b)
-{
-    return b.type > 1.5f ? 0.0f : (b.type * 2.0f - 1.0f) * 4.0f;
-}
-
 static std::array<float, 6> eqCoeffs (const EqBand& b, double sr)
 {
     if (b.type < 0.5f) return Shelf::makeLowShelf (sr, juce::jlimit (30.0f, 400.0f, b.freq), 0.7f,
                                                    juce::Decibels::decibelsToGain (b.gain));
-    if (b.type > 1.5f) return Shelf::makeHighShelf (sr, 2200.0f, 0.7f,
+    if (b.type > 1.5f) return Shelf::makeHighShelf (sr, juce::jlimit (1000.0f, 9000.0f, b.freq), 0.7f,
                                                     juce::Decibels::decibelsToGain (b.gain));
     return Shelf::makePeakFilter (sr, juce::jlimit (40.0f, 12000.0f, b.freq), juce::jlimit (0.3f, 4.0f, b.q),
                                   juce::Decibels::decibelsToGain (b.gain));
@@ -280,6 +274,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     std::atomic<float> low { 5 }, mid { 5 }, treble { 5 }, trimIn { 1 }, makeup { 0.3f };
     std::atomic<int> cab { 0 }; float refCrest = 12;
     juce::AudioBuffer<float> userIr; double userIrRate = 44100; juce::String userIrPath;
+    juce::AudioBuffer<float> cloneIr; double cloneRate = 44100;   // IR computed from the song
     juce::dsp::Oversampling<float> os { 1, 2, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR };
     juce::dsp::IIR::Filter<float> tone[3];
     // integrated EQ: first an amp-style tone stack, then five parametric bands set while cloning
@@ -434,6 +429,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     juce::AudioBuffer<float> cabIr (int type, double& sr)
     {
         if (type == 3 && userIr.getNumSamples() > 0) { sr = userIrRate; return userIr; }
+        if (type == 4 && cloneIr.getNumSamples() > 0) { sr = cloneRate; return cloneIr; }
         sr = rate; return builtInCab (juce::jlimit (0, 2, type), rate);
     }
     void loadCab()
@@ -474,7 +470,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         const int part = juce::jmin (len - start, (int) (diRate * 3));
 
         const Spec target = bands (refG, refRate);
-        Spec basis[3], cabs[4]; juce::AudioBuffer<float> irs[4];
+        Spec basis[3], cabs[4]; juce::AudioBuffer<float> irs[5];
         const int numCabs = userIr.getNumSamples() > 0 ? 4 : 3;
         for (int c = 0; c < numCabs; ++c)
         {
@@ -492,35 +488,6 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             basis[k].resize (24);
             for (int i = 0; i < 24; ++i)
                 basis[k][i] = (float) juce::Decibels::gainToDecibels (co.getMagnitudeForFrequency (90.0 * std::pow (7000.0 / 90.0, i / 23.0), diRate)) / 5.0f;
-        }
-
-        // EQ design: spectrum of the song's guitar and of the current tone stack, on the same grid
-        Spec target24 (numBands24);
-        {
-            const Spec t = bands (refG, refRate);
-            const Spec m = bands (spectrum (di.data(), len), diRate);
-            for (int i = 0; i < numBands24; ++i) target24[i] = t[i] - m[i] - cabs[0][i];
-        }
-        Spec src24 = bands (spectrum (di.data(), len), diRate);
-        {   // the eq follows the amp tone stack, so the same filters are taken into account here
-            const float knobs[3] = { low.load(), mid.load(), treble.load() };
-            juce::dsp::IIR::Filter<float> f[3];
-            std::vector<float> t ((size_t) len, 0.0f);
-            for (int k = 0; k < 3; ++k)
-                f[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, diRate, knobs[k]));
-            for (int i = 0; i < len; ++i)
-            {
-                float v = di[i] * trimIn;
-                for (int k = 0; k < 3; ++k) v = f[k].processSample (v);
-                t[i] = v;
-            }
-            src24 = bands (spectrum (t.data(), len), diRate);
-            float m = 0; for (int i = 0; i < numBands24; ++i) m += src24[i]; m /= numBands24;
-            for (int i = 0; i < numBands24; ++i) src24[i] -= m;
-        }
-        {
-            float m = 0; for (int i = 0; i < numBands24; ++i) m += src24[i]; m /= numBands24;
-            for (int i = 0; i < numBands24; ++i) src24[i] -= m;      // level free, only the shape matters
         }
 
         float best = 1.0e9f;
@@ -576,6 +543,50 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 }
             }
         }
+        {
+            Tight hp;
+            juce::dsp::IIR::Filter<float> stack[3];
+            const float knob[3] = { pickLow, pickMid, pickTreble };
+            for (int k = 0; k < 3; ++k)
+                stack[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, diRate, knob[k]));
+            for (int i = 0; i < len; ++i)
+            {
+                float v = preamp (hp.process (di[i], diRate) * trimIn, pickDrive);
+                for (auto& f : stack) v = f.processSample (v);
+                out[i] = v;
+            }
+            const Spec src = spectrum (out.data(), len);
+            Spec mag (N / 2 + 1);
+            for (int b = 0; b <= N / 2; ++b)
+            {
+                const int lo = int (b * 0.92f), hi = juce::jmin (N / 2, int (b * 1.09f) + 1);
+                double t = 0, q = 0;
+                for (int j = lo; j <= hi; ++j)
+                {
+                    const double pos = juce::jmin (j * diRate / refRate, double (N / 2 - 1));
+                    const int i = (int) pos; const double fr = pos - i;
+                    t += refG[i] * (1 - fr) + refG[i + 1] * fr;
+                    q += src[j];
+                }
+                mag[b] = (float) std::sqrt (t / q);
+            }
+            double sum = 0; int num = 0;
+            for (int b = int (150 * N / diRate); b <= int (4000 * N / diRate); ++b) { sum += std::log (mag[b] + 1.0e-9f); ++num; }
+            const float level = (float) std::exp (sum / num);
+            for (int b = 0; b <= N / 2; ++b)
+            {
+                const double f = juce::jmax (10.0, b * diRate / N);
+                mag[b] = juce::jlimit (0.03f, 8.0f, mag[b] / level)
+                       * (float) (1.0 / std::sqrt ((1.0 + std::pow (70.0 / f, 6.0)) * (1.0 + std::pow (f / 9000.0, 8.0))));
+            }
+            auto ir = minPhase (mag);
+            {
+                const juce::ScopedLock sl (getCallbackLock());
+                cloneIr = ir; cloneRate = diRate;
+            }
+            irs[4] = ir; pickCab = 4;
+        }
+
         // fixed band layout: low shelf at 100 Hz, three bells, high shelf at 4 kHz
         {
             const double f[numEq] = { 100.0, 240.0, 750.0, 2000.0, 4000.0 };
@@ -585,25 +596,59 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             { eq[b].type = t[b]; eq[b].freq = float (f[b]); eq[b].q = q[b]; eq[b].gain = 0.0f; eq[b].autoGain = true; }
         }
 
-        std::vector<float> basisE[numEq];
-        for (int b = 0; b < numEq; ++b) eqBandShape (eq[b], diRate, basisE[b]);
+        {
+            Tight hp;
+            juce::dsp::IIR::Filter<float> stack[3];
+            const float knob[3] = { pickLow, pickMid, pickTreble };
+            for (int k = 0; k < 3; ++k)
+                stack[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, diRate, knob[k]));
+            for (int i = 0; i < len; ++i)
+            {
+                float v = preamp (hp.process (di[i], diRate) * trimIn, pickDrive);
+                for (auto& f : stack) v = f.processSample (v);
+                out[i] = v;
+            }
+            std::vector<float> y ((size_t) part, 0.0f);
+            const int taps = juce::jmin (1024, irs[pickCab].getNumSamples());
+            const float* h = irs[pickCab].getReadPointer (0);
+            for (int i = 0; i < part; ++i)
+                for (int t = 0; t < taps && t <= i; ++t) y[i] += h[t] * out[start + i - t];
 
-        {   // least squares over the full grid, shaped like the amp/cab minus our own signal
-            float g[numEq] = { 0, 0, 0, 0, 0 };
+            const Spec got = bands (spectrum (y.data(), part), diRate);
+            Spec want (numBands24);
+            float mean = 0;
+            for (int i = 0; i < numBands24; ++i) { want[i] = target[i] - got[i]; mean += want[i] / numBands24; }
+            for (auto& w : want) w -= mean;          // only the shape matters, not the level
+
+            std::vector<float> perDb[numEq];         // effect of each band per dB of gain
+            for (int b = 0; b < numEq; ++b)
+            {
+                EqBand probe = eq[b]; probe.gain = 6.0f;
+                juce::dsp::IIR::Coefficients<float> co (eqCoeffs (probe, diRate));
+                for (int i = 0; i < numBands24; ++i)
+                    perDb[b].push_back ((float) juce::Decibels::gainToDecibels (co.getMagnitudeForFrequency (bandHz (i), diRate)) / 6.0f);
+            }
+            float g[numEq] = {};
             for (int it = 0; it < 120; ++it)
                 for (int b = 0; b < numEq; ++b)
                 {
-                    float num = 0, den = 0;
+                    float num = 0, den = 0.5f;
                     for (int i = 0; i < numBands24; ++i)
                     {
-                        float rest = target24[i] - src24[i];
-                        for (int j = 0; j < numEq; ++j) if (j != b) rest -= g[j] * basisE[j][i];
-                        num += rest * basisE[b][i]; den += basisE[b][i] * basisE[b][i];
+                        float rest = want[i];
+                        for (int j = 0; j < numEq; ++j) if (j != b) rest -= g[j] * perDb[j][i];
+                        num += rest * perDb[b][i]; den += perDb[b][i] * perDb[b][i];
                     }
-                    num -= 0.02f * g[b]; den += 0.02f;    // just enough to stop bands fighting
-                    g[b] = juce::jlimit (-12.0f, 12.0f, num / den);
+                    g[b] = juce::jlimit (-9.0f, 9.0f, num / den);
                 }
-            for (int b = 0; b < numEq; ++b) eq[b].gain = g[b];
+            for (int b = 0; b < numEq; ++b) eq[b].gain = eq[b].clone = g[b];
+
+            juce::dsp::IIR::Filter<float> f[numEq];  // loudness including the EQ
+            for (int b = 0; b < numEq; ++b)
+                f[b].coefficients = new juce::dsp::IIR::Coefficients<float> (eqCoeffs (eq[b], diRate));
+            double q = 0;
+            for (float v : y) { for (auto& e1 : f) v = e1.processSample (v); q += v * v; }
+            pickMakeup = juce::jlimit (0.05f, 4.0f, 0.16f / (float) std::sqrt (q / part + 1.0e-9));
         }
 
         // hand the result over to the controls, now that the search is done
@@ -611,10 +656,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         low.store (pickLow); mid.store (pickMid); treble.store (pickTreble);
         makeup.store (pickMakeup);
 
-        // loudness of the bands themselves is compensated, so only the shape survives
-        trimIn.store (juce::jlimit (0.2f, 40.0f, trimIn.load() * std::pow (10.0f, -juce::jlimit (-6.0f, 6.0f,
-                                    (eq[0].gain + eq[1].gain + eq[2].gain + eq[3].gain + eq[4].gain) / 5.0f) / 20.0f)));
-        eqActive = true;
+        eqActive = true; eqOn = true;
 
         // ------------------------------------------------------------------ bass rig
         designBass();
@@ -662,13 +704,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             juce::dsp::IIR::Filter<float> f[numEq];
             for (int b = 0; b < numEq; ++b)
             {
-                BEq probe;
-                probe.freq = eq[b].freq; probe.q = eq[b].q;
-                probe.gain = eq[b].autoGain ? bandGain (eq[b]) : eq[b].gain;
-                f[b].coefficients = new juce::dsp::IIR::Coefficients<float> (
-                    eq[b].type < 0.5f ? Shelf::makeLowShelf (diRate, juce::jlimit (30.0f, 400.0f, probe.freq), 0.7f, juce::Decibels::decibelsToGain (probe.gain))
-                  : eq[b].type > 1.5f ? Shelf::makeHighShelf (diRate, 2200.0f, 0.7f, juce::Decibels::decibelsToGain (probe.gain))
-                                      : Shelf::makePeakFilter (diRate, juce::jlimit (40.0f, 12000.0f, probe.freq), juce::jlimit (0.3f, 4.0f, probe.q), juce::Decibels::decibelsToGain (probe.gain)));
+                f[b].coefficients = new juce::dsp::IIR::Coefficients<float> (eqCoeffs (eq[b], diRate));
                 f[b].reset();
             }
             for (int i = 0; i < part; ++i)
@@ -676,7 +712,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         }
         {   // cab of the chosen type, straight from the design data
             double sr; auto ir = cabIr (cab, sr);
-            const int taps = juce::jmin (384, ir.getNumSamples());
+            const int taps = juce::jmin (1024, ir.getNumSamples());
             const float* h = ir.getReadPointer (0);
             std::vector<float> z ((size_t) part, 0.0f);
             for (int i = 0; i < part; ++i)
@@ -1032,9 +1068,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         guitarEq.process (juce::dsp::ProcessContextReplacing<float> (gb));
         if (eqOn)
         {
-            for (int b = 0; b < numEq; ++b)
-                eqF[b].coefficients = new juce::dsp::IIR::Coefficients<float> (eqCoeffs (
-                    { eq[b].type, eq[b].freq, eq[b].q, eq[b].autoGain ? bandGain (eq[b]) : eq[b].gain }, rate));
+            for (int b = 0; b < numEq; ++b) *eqF[b].coefficients = eqCoeffs (eq[b], rate);
             for (int i = 0; i < n; ++i)
                 for (int b = 0; b < numEq; ++b) x[i] = eqF[b].processSample (x[i]);
         }
@@ -1084,7 +1118,9 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         s.writeFloat (low); s.writeFloat (mid); s.writeFloat (treble); s.writeFloat (trimIn); s.writeFloat (makeup);
         s.writeInt (cab); s.writeFloat (refCrest); s.writeString (userIrPath);
         for (int b = 0; b < numEq; ++b) { s.writeFloat (eq[b].type); s.writeFloat (eq[b].freq); s.writeFloat (eq[b].q); s.writeFloat (eq[b].gain); }
-        s.writeBool (eqActive);
+        s.writeBool (eqActive); s.writeBool (eqOn);
+        for (auto& b : eq) s.writeFloat (b.clone);
+        if (cloneIr.getNumSamples() == N) { s.writeDouble (cloneRate); s.write (cloneIr.getReadPointer (0), N * sizeof (float)); }
     }
     void setStateInformation (const void* data, int size) override
     {
@@ -1108,6 +1144,13 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             for (int b = 0; b < numEq; ++b)
             { eq[b].type = s.readFloat(); eq[b].freq = s.readFloat(); eq[b].q = s.readFloat(); eq[b].gain = s.readFloat(); }
         if (! s.isExhausted()) eqActive = s.readBool();
+        for (auto& b : eq) b.clone = b.gain;
+        if (! s.isExhausted()) { eqOn = s.readBool(); for (auto& b : eq) b.clone = s.readFloat(); }
+        if (! s.isExhausted())
+        {
+            cloneRate = s.readDouble(); cloneIr.setSize (1, N);
+            s.read (cloneIr.getWritePointer (0), N * (int) sizeof (float));
+        }
         build();
     }
 
@@ -1164,7 +1207,8 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         solo.setToggleState (p.bassSolo, juce::dontSendNotification);
         solo.onClick = [this] { p.bassSolo = solo.getToggleState(); };
         addAndMakeVisible (solo);
-        cabBox.addItemList ({ "Cab: 4x12 Modern", "Cab: 4x12 Vintage", "Cab: 2x12 Offen", "Cab: Eigene IR" }, 1);
+        cabBox.addItemList ({ "Cab: 4x12 Modern", "Cab: 4x12 Vintage", "Cab: 2x12 Offen", "Cab: Eigene IR", "Cab: Klon-IR (aus Song)" }, 1);
+        cabBox.setItemEnabled (5, p.cloneIr.getNumSamples() > 0);
         cabBox.setSelectedId (p.cab + 1, juce::dontSendNotification);
         cabBox.onChange = [this] { p.cab = cabBox.getSelectedId() - 1; p.loadCab(); };
         irButton.onClick = [this]
@@ -1209,16 +1253,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
             p.match(); p.build();
         };
         eqOn.setToggleState (p.eqOn, juce::dontSendNotification);
-        eqOn.onClick = [this]
-        {
-            p.eqOn = eqOn.getToggleState();
-            {
-                const juce::ScopedLock sl (p.getCallbackLock());
-                for (int b = 0; b < numEq; ++b)
-                    p.eq[b].autoGain = eqAuto.getToggleState();     // the band gains follow the clone until you move them
-            }
-            for (int b = 0; b < numEq; ++b) eqGain[b].setValue (p.eq[b].autoGain ? bandGain (p.eq[b]) : p.eq[b].gain, juce::dontSendNotification);
-        };
+        eqOn.onClick = [this] { p.eqOn = eqOn.getToggleState(); };
         addAndMakeVisible (eqOn);
 
         for (int b = 0; b < numEq; ++b)
@@ -1232,7 +1267,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
             eqQ[b].setValue (band.q, juce::dontSendNotification);
             eqQ[b].onValueChange = [this, b] { const juce::ScopedLock sl (p.getCallbackLock()); p.eq[b].q = (float) eqQ[b].getValue(); };
             eqGain[b].setRange (-12.0, 12.0, 0.1);
-            eqGain[b].setValue (band.autoGain ? bandGain (band) : band.gain, juce::dontSendNotification);
+            eqGain[b].setValue (band.gain, juce::dontSendNotification);
             eqGain[b].onValueChange = [this, b]
             {
                 const juce::ScopedLock sl (p.getCallbackLock());
@@ -1258,8 +1293,12 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         eqAuto.onClick = [this]
         {
             const juce::ScopedLock sl (p.getCallbackLock());
-            for (int b = 0; b < numEq; ++b) p.eq[b].autoGain = eqAuto.getToggleState();
-            for (int b = 0; b < numEq; ++b) eqGain[b].setValue (p.eq[b].autoGain ? bandGain (p.eq[b]) : p.eq[b].gain, juce::dontSendNotification);
+            for (int b = 0; b < numEq; ++b)
+            {
+                p.eq[b].autoGain = eqAuto.getToggleState();
+                if (p.eq[b].autoGain) p.eq[b].gain = p.eq[b].clone;
+                eqGain[b].setValue (p.eq[b].gain, juce::dontSendNotification);
+            }
         };
         addAndMakeVisible (eqAuto);
 
@@ -1316,6 +1355,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
             const float v[] = { p.drive, p.low, p.mid, p.treble };
             const int at[] = { 0, 5, 6, 7 };
             for (int i = 0; i < 4; ++i) if (! s[at[i]].isMouseButtonDown()) s[at[i]].setValue (v[i], juce::dontSendNotification);
+            cabBox.setItemEnabled (5, p.cloneIr.getNumSamples() > 0);
             cabBox.setSelectedId (p.cab + 1, juce::dontSendNotification);
             if (p.eqActive)
             {
