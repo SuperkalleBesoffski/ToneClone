@@ -69,6 +69,72 @@ struct Octaver   // one octave down: two crossfading delay taps
     }
 };
 
+static juce::AudioBuffer<float> minPhase (const Spec& mag)   // magnitude -> latency free impulse response
+{
+    juce::dsp::FFT fft (order);
+    std::vector<juce::dsp::Complex<float>> a (N), c (N);
+    for (int k = 0; k < N; ++k) a[k] = std::log (juce::jmax (1.0e-3f, mag[k <= N / 2 ? k : N - k]));
+    fft.perform (a.data(), c.data(), true);
+    for (int n = 1; n < N; ++n) c[n] *= n < N / 2 ? 2.0f : (n == N / 2 ? 1.0f : 0.0f);
+    fft.perform (c.data(), a.data(), false);
+    for (auto& v : a) v = std::exp (v);
+    fft.perform (a.data(), c.data(), true);
+    juce::AudioBuffer<float> ir (1, N);
+    for (int n = 0; n < N; ++n) ir.setSample (0, n, c[n].real());
+    return ir;
+}
+
+static juce::AudioBuffer<float> builtInCab (int type, double sr)
+{
+    // low cut, resonance, presence, high cut (Hz): modern 4x12, vintage 4x12, open 2x12
+    const double p[3][4] = { { 85, 120, 2800, 5500 }, { 80, 100, 2200, 4500 }, { 110, 160, 3200, 6200 } };
+    const auto& c = p[type];
+    Spec mag (N / 2 + 1);
+    auto bump = [] (double f, double at, double db) { const double o = std::log2 (f / at); return std::pow (10.0, db / 20.0 * std::exp (-o * o * 3.0)); };
+    for (int b = 0; b <= N / 2; ++b)
+    {
+        const double f = juce::jmax (10.0, b * sr / N);
+        mag[b] = float (bump (f, c[1], 4.0) * bump (f, 450.0, -3.0) * bump (f, c[2], 5.0)
+                        / std::sqrt ((1.0 + std::pow (c[0] / f, 6.0)) * (1.0 + std::pow (f / c[3], 8.0))));
+    }
+    return minPhase (mag);
+}
+
+static float preamp (float x, float gain)   // two tube-like stages
+{
+    const float a = std::tanh (x * (1.0f + gain * gain * 60.0f) + 0.15f) - 0.1489f;
+    return std::tanh (a * (1.0f + gain * 6.0f));
+}
+
+static Spec bands (const Spec& p, double sr)   // 24 log spaced bands in dB, 90 Hz to 7 kHz
+{
+    Spec out (24);
+    for (int i = 0; i < 24; ++i)
+    {
+        const double f = 90.0 * std::pow (7000.0 / 90.0, i / 23.0);
+        const int lo = juce::roundToInt (f / 1.12 * N / sr), hi = juce::jmin (N / 2, juce::roundToInt (f * 1.12 * N / sr));
+        double e = 0; for (int b = lo; b <= hi; ++b) e += p[b];
+        out[i] = float (10.0 * std::log10 (e / (hi - lo + 1) + 1.0e-12));
+    }
+    return out;
+}
+
+static float crestDb (const std::vector<float>& v)
+{
+    double e = 0; float peak = 0;
+    for (float x : v) { e += x * x; peak = juce::jmax (peak, std::abs (x)); }
+    return float (20.0 * std::log10 (peak / std::sqrt (e / juce::jmax (1, (int) v.size()) + 1.0e-12) + 1.0e-9));
+}
+
+using Shelf = juce::dsp::IIR::ArrayCoefficients<float>;
+static std::array<float, 6> toneCoeffs (int band, double sr, float knob)   // knob 0..10, 5 = flat
+{
+    const float g = juce::Decibels::decibelsToGain ((knob - 5.0f) * 2.4f);
+    if (band == 0) return Shelf::makeLowShelf (sr, 150.0f, 0.7f, g);
+    if (band == 1) return Shelf::makePeakFilter (sr, 650.0f, 0.7f, g);
+    return Shelf::makeHighShelf (sr, 2200.0f, 0.7f, g);
+}
+
 struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
 {
     std::atomic<float> drive { 0.15f }, guitarGain { 1.0f }, bassGain { 0.8f };
@@ -80,6 +146,11 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     Spec refG, refB, newG, newB; double refRate = 44100, rate = 44100, diRate = 44100;
     juce::dsp::Convolution guitarEq, bassEq;
     Octaver octaver; Tight tight; float envelope = 0;
+    std::atomic<float> low { 5 }, mid { 5 }, treble { 5 }, trimIn { 1 }, makeup { 0.3f };
+    std::atomic<int> cab { 0 }; float refCrest = 12;
+    juce::AudioBuffer<float> userIr; double userIrRate = 44100; juce::String userIrPath;
+    juce::dsp::Oversampling<float> os { 1, 2, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR };
+    juce::dsp::IIR::Filter<float> tone[3];
     juce::AudioBuffer<float> bass;
 
     juce::AudioBuffer<float> song;
@@ -131,7 +202,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 newG = spectrum (stems.guitar.data(), len);
                 newB = spectrum ((hasBass ? stems.bass : stems.guitar).data(), len);
             }
-            drive = juce::jlimit (0.0f, 0.6f, (17.0f - juce::Decibels::gainToDecibels (peak / rms)) / 14.0f);
+            juce::ignoreUnused (peak); refCrest = crestDb (stems.guitar);
             say (hasBass ? "Gitarre und Bass getrennt." : "Kein Bass gefunden, nutze Gitarre für den Basston.");
             triggerAsyncUpdate();
         }
@@ -141,7 +212,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     void handleAsyncUpdate() override
     {
         { const juce::ScopedLock sl (textLock); refG = newG; refB = newB; refRate = 44100.0; }
-        build();
+        match(); build();
     }
 
     void startLearning()
@@ -181,44 +252,132 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         }
         const float trim = juce::jmin (1.0f, (float) std::sqrt (in / (limited + 1.0e-12)));
 
-        juce::dsp::FFT fft (order);
-        std::vector<juce::dsp::Complex<float>> a (N), c (N);
-        for (int k = 0; k < N; ++k)
-            a[k] = std::log (juce::jlimit (0.06f, 4.0f, gain[k <= N / 2 ? k : N - k] * norm) * trim);
-        fft.perform (a.data(), c.data(), true);
-        for (int n = 1; n < N; ++n) c[n] *= n < N / 2 ? 2.0f : (n == N / 2 ? 1.0f : 0.0f);
-        fft.perform (c.data(), a.data(), false);
-        for (auto& v : a) v = std::exp (v);
-        fft.perform (a.data(), c.data(), true);
-        juce::AudioBuffer<float> ir (1, N);
-        for (int n = 0; n < N; ++n) ir.setSample (0, n, c[n].real());
-        return ir;
+        Spec h (N / 2 + 1);
+        for (int b = 0; b <= N / 2; ++b) h[b] = juce::jlimit (0.06f, 4.0f, gain[b] * norm) * trim;
+        return minPhase (h);
+    }
+
+    juce::AudioBuffer<float> cabIr (int type, double& sr)
+    {
+        if (type == 3 && userIr.getNumSamples() > 0) { sr = userIrRate; return userIr; }
+        sr = rate; return builtInCab (juce::jlimit (0, 2, type), rate);
+    }
+    void loadCab()
+    {
+        double sr; auto ir = cabIr (cab, sr);
+        using C = juce::dsp::Convolution;
+        guitarEq.loadImpulseResponse (std::move (ir), sr, C::Stereo::no, C::Trim::no, C::Normalise::no);
+    }
+    bool loadUserIr (const juce::File& file)
+    {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (file));
+        if (r == nullptr) return false;
+        const int len = (int) std::min<juce::int64> (r->lengthInSamples, 8192);
+        userIr.setSize (1, len); r->read (&userIr, 0, len, 0, true, false);
+        userIrRate = r->sampleRate; userIrPath = file.getFullPathName();
+        // level the IR to about 0 dB
+        std::vector<float> t (2 * 8192);
+        std::copy_n (userIr.getReadPointer (0), len, t.begin());
+        juce::dsp::FFT fft (13); fft.performFrequencyOnlyForwardTransform (t.data());
+        const int lo = int (200 * 8192 / userIrRate), hi = int (3000 * 8192 / userIrRate);
+        float sum = 0; for (int b = lo; b < hi; ++b) sum += t[b];
+        if (sum > 0) userIr.applyGain ((hi - lo) / sum);
+        return true;
+    }
+
+    // set gain, EQ and cab so that the learned DI comes close to the song's guitar
+    void match()
+    {
+        const int len = captured;
+        if (refG.empty() || len < N * 4) return;
+        double e = 0; int cnt = 0;
+        for (int i = 0; i < len; ++i) if (std::abs (di[i]) > 0.005f) { e += di[i] * di[i]; ++cnt; }
+        if (cnt < N) return say ("DI zu leise, bitte Eingangspegel prüfen.");
+        trimIn = juce::jlimit (0.2f, 40.0f, 0.125f / (float) std::sqrt (e / cnt));
+        int start = 0; while (start < len - N && std::abs (di[start]) < 0.02f) ++start;
+        const int part = juce::jmin (len - start, (int) (diRate * 2));
+
+        const Spec target = bands (refG, refRate);
+        Spec basis[3], cabs[4]; juce::AudioBuffer<float> irs[4];
+        const int numCabs = userIr.getNumSamples() > 0 ? 4 : 3;
+        for (int c = 0; c < numCabs; ++c)
+        {
+            double sr; irs[c] = cabIr (c, sr);
+            std::vector<float> pad (N, 0.0f);
+            std::copy_n (irs[c].getReadPointer (0), juce::jmin (N, irs[c].getNumSamples()), pad.begin());
+            juce::dsp::FFT fft (order); std::vector<float> t (2 * N);
+            std::copy (pad.begin(), pad.end(), t.begin()); fft.performFrequencyOnlyForwardTransform (t.data());
+            Spec pw (N / 2 + 1); for (int b = 0; b <= N / 2; ++b) pw[b] = t[b] * t[b];
+            cabs[c] = bands (pw, sr);
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            juce::dsp::IIR::Coefficients<float> co (toneCoeffs (k, diRate, 10.0f));
+            basis[k].resize (24);
+            for (int i = 0; i < 24; ++i)
+                basis[k][i] = (float) juce::Decibels::gainToDecibels (co.getMagnitudeForFrequency (90.0 * std::pow (7000.0 / 90.0, i / 23.0), diRate)) / 5.0f;
+        }
+
+        float best = 1.0e9f;
+        std::vector<float> out ((size_t) len);
+        for (float g = 0.05f; g < 1.0f; g += 0.1f)
+        {
+            Tight hp;
+            for (int i = 0; i < len; ++i) out[i] = preamp (hp.process (di[i], diRate) * trimIn, g);
+            const Spec pre = bands (spectrum (out.data(), len), diRate);
+            for (int c = 0; c < numCabs; ++c)
+            {
+                float knob[3] = { 5, 5, 5 };
+                Spec err (24); float offset = 0;
+                for (int i = 0; i < 24; ++i) { err[i] = target[i] - pre[i] - cabs[c][i]; offset += err[i] / 24; }
+                for (int it = 0; it < 30; ++it)   // least squares by coordinate descent
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        float num = 0, den = 0.5f;
+                        for (int i = 0; i < 24; ++i)
+                        {
+                            float rest = err[i] - offset;
+                            for (int j = 0; j < 3; ++j) if (j != k) rest -= (knob[j] - 5) * basis[j][i];
+                            num += rest * basis[k][i]; den += basis[k][i] * basis[k][i];
+                        }
+                        knob[k] = juce::jlimit (0.0f, 10.0f, 5 + num / den);
+                        offset = 0;
+                        for (int i = 0; i < 24; ++i)
+                            offset += (err[i] - (knob[0] - 5) * basis[0][i] - (knob[1] - 5) * basis[1][i] - (knob[2] - 5) * basis[2][i]) / 24;
+                    }
+                float miss = 0;
+                for (int i = 0; i < 24; ++i)
+                {
+                    const float d = err[i] - offset - (knob[0] - 5) * basis[0][i] - (knob[1] - 5) * basis[1][i] - (knob[2] - 5) * basis[2][i];
+                    miss += d * d / 24;
+                }
+                std::vector<float> y ((size_t) part, 0.0f);
+                const int taps = juce::jmin (512, irs[c].getNumSamples());
+                const float* h = irs[c].getReadPointer (0);
+                for (int i = 0; i < part; ++i)
+                    for (int t = 0; t < taps && t <= i; ++t) y[i] += h[t] * out[start + i - t];
+                const float score = std::sqrt (miss) + 0.7f * std::abs (crestDb (y) - refCrest);
+                if (score < best)
+                {
+                    best = score; drive = g; cab = c; low = knob[0]; mid = knob[1]; treble = knob[2];
+                    double q = 0; for (float v : y) q += v * v;
+                    makeup = juce::jlimit (0.05f, 4.0f, 0.16f / (float) std::sqrt (q / part + 1.0e-9));
+                }
+            }
+        }
+        ready = true; say ("Ton geklont. Regler sind frei einstellbar.");
     }
 
     void build()
     {
-        int len = captured;
-        if (refG.empty() || len < N * 4) return;
-        // bring the learned DI to the current project sample rate
-        std::vector<float> src (di.begin(), di.begin() + len);
-        if (diRate != rate)
-        {
-            std::vector<float> in (src);
-            in.resize ((size_t) len + 8, 0.0f);
-            src.assign ((size_t) (len * rate / diRate), 0.0f);
-            juce::LagrangeInterpolator resampler;
-            resampler.process (diRate / rate, in.data(), src.data(), (int) src.size());
-            len = (int) src.size();
-        }
-        std::vector<float> g ((size_t) len), o ((size_t) len);
-        Octaver oct; oct.prepare (rate); Tight hp;
-        for (int i = 0; i < len; ++i)
-        {
-            g[i] = saturate (hp.process (src[(size_t) i], rate), drive);
-            o[i] = saturate (oct.process (src[(size_t) i]), drive * 0.15f);
-        }
+        loadCab();
+        const int len = captured;
+        if (refB.empty() || len < N * 4) return;
+        std::vector<float> o ((size_t) len);
+        Octaver oct; oct.prepare (diRate);
+        for (int i = 0; i < len; ++i) o[i] = saturate (oct.process (di[i]), 0.05f);
         using C = juce::dsp::Convolution;
-        guitarEq.loadImpulseResponse (design (spectrum (g.data(), len), false), rate, C::Stereo::no, C::Trim::no, C::Normalise::no);
         bassEq.loadImpulseResponse (design (spectrum (o.data(), len), true), rate, C::Stereo::no, C::Trim::no, C::Normalise::no);
         ready = true;
     }
@@ -229,6 +388,12 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         const juce::dsp::ProcessSpec spec { sr, (juce::uint32) block, 1 };
         guitarEq.prepare (spec); bassEq.prepare (spec); octaver.prepare (sr);
         bass.setSize (1, block);
+        os.initProcessing ((size_t) block); os.reset();
+        for (int k = 0; k < 3; ++k)
+        {
+            tone[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, sr, 5.0f));
+            tone[k].reset();
+        }
         delayLine.assign ((size_t) (sr * 0.018), 0.0f); delayPos = 0;   // 18 ms for the doubled side
         build();
     }
@@ -249,15 +414,24 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         for (int i = 0; i < n; ++i)
         {
             if (learning && captured < (int) di.size()) di[(size_t) captured++] = x[i];
-            y[i] = saturate (octaver.process (x[i]), drive * 0.15f);
-            x[i] = saturate (tight.process (x[i], rate), drive);
+            y[i] = saturate (octaver.process (x[i]), 0.05f);
+            x[i] = tight.process (x[i], rate) * trimIn;
         }
-        if (ready)
+        juce::dsp::AudioBlock<float> gb (&x, 1, (size_t) n), bb (&y, 1, (size_t) n);
+        auto up = os.processSamplesUp (gb);
+        const float gain = drive;
+        for (size_t i = 0; i < up.getNumSamples(); ++i)
+            up.setSample (0, (int) i, preamp (up.getSample (0, (int) i), gain));
+        os.processSamplesDown (gb);
+        const float knobs[] = { low, mid, treble };
+        for (int k = 0; k < 3; ++k)
         {
-            juce::dsp::AudioBlock<float> gb (&x, 1, (size_t) n), bb (&y, 1, (size_t) n);
-            guitarEq.process (juce::dsp::ProcessContextReplacing<float> (gb));
-            bassEq.process (juce::dsp::ProcessContextReplacing<float> (bb));
+            *tone[k].coefficients = toneCoeffs (k, rate, knobs[k]);
+            for (int i = 0; i < n; ++i) x[i] = tone[k].processSample (x[i]);
         }
+        guitarEq.process (juce::dsp::ProcessContextReplacing<float> (gb));
+        buffer.applyGain (0, 0, n, makeup);
+        if (ready) bassEq.process (juce::dsp::ProcessContextReplacing<float> (bb));
         const bool stereo = buffer.getNumChannels() > 1;
         const float gv = (bassOn && bassSolo) ? 0.0f : guitarGain.load(), bv = bassOn ? bassGain.load() : 0.0f;
         const float gp = guitarPan, bp = bassPan;
@@ -295,6 +469,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         s.writeInt (r); s.write (refG.data(), r * sizeof (float)); s.write (refB.data(), r * sizeof (float));
         s.writeInt (d); s.write (di.data(), d * sizeof (float));
         s.writeFloat (guitarPan); s.writeFloat (bassPan); s.writeBool (wide); s.writeBool (bassSolo);
+        s.writeFloat (low); s.writeFloat (mid); s.writeFloat (treble); s.writeFloat (trimIn); s.writeFloat (makeup);
+        s.writeInt (cab); s.writeFloat (refCrest); s.writeString (userIrPath);
     }
     void setStateInformation (const void* data, int size) override
     {
@@ -308,6 +484,12 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         const juce::ScopedLock sl (getCallbackLock());
         di.resize (d); s.read (di.data(), d * (int) sizeof (float)); captured = d;
         if (! s.isExhausted()) { guitarPan = s.readFloat(); bassPan = s.readFloat(); wide = s.readBool(); bassSolo = s.readBool(); }
+        if (! s.isExhausted())
+        {
+            low = s.readFloat(); mid = s.readFloat(); treble = s.readFloat(); trimIn = s.readFloat(); makeup = s.readFloat();
+            cab = s.readInt(); refCrest = s.readFloat();
+            const auto path = s.readString(); if (path.isNotEmpty()) loadUserIr (juce::File (path));
+        }
         build();
     }
 
@@ -329,18 +511,19 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
     ToneClone& p;
     juce::TextButton load { "1. Song laden (.wav/.mp3)" }, learn { "2. DI lernen: Start" };
     juce::ToggleButton solo { "Bass Solo" }, bass { "Bass Mode" }, wide { "Gitarre doppeln (ganz links + ganz rechts)" };
-    juce::Slider s[5]; juce::Label l[5], status;
+    juce::Slider s[8]; juce::Label l[8], status;
+    juce::ComboBox cabBox; juce::TextButton irButton { "Eigene IR laden" };
     std::unique_ptr<juce::FileChooser> chooser;
 
     explicit Editor (ToneClone& t) : AudioProcessorEditor (t), p (t)
     {
-        std::atomic<float>* values[] = { &p.drive, &p.guitarGain, &p.bassGain, &p.guitarPan, &p.bassPan };
-        const char* names[] = { "Drive", "Gitarre", "Bass", "Pan Git.", "Pan Bass" };
-        for (int i = 0; i < 5; ++i)
+        std::atomic<float>* values[] = { &p.drive, &p.guitarGain, &p.bassGain, &p.guitarPan, &p.bassPan, &p.low, &p.mid, &p.treble };
+        const char* names[] = { "Gain", "Gitarre", "Bass-Pegel", "Pan Git.", "Pan Bass", "Bass", "Middle", "Treble" };
+        for (int i = 0; i < 8; ++i)
         {
             auto* v = values[i];
-            s[i].setRange (i > 2 ? -1.0 : 0.0, i == 1 || i == 2 ? 2.0 : 1.0, 0.01);
-            if (i > 2) s[i].setDoubleClickReturnValue (true, 0.0);
+            s[i].setRange (i == 3 || i == 4 ? -1.0 : 0.0, i > 4 ? 10.0 : (i == 1 || i == 2 ? 2.0 : 1.0), 0.01);
+            if (i > 2) s[i].setDoubleClickReturnValue (true, i > 4 ? 5.0 : 0.0);
             s[i].setValue (v->load(), juce::dontSendNotification);
             s[i].onValueChange = [this, i, v] { *v = (float) s[i].getValue(); };
             l[i].setText (names[i], juce::dontSendNotification);
@@ -353,7 +536,19 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         solo.setToggleState (p.bassSolo, juce::dontSendNotification);
         solo.onClick = [this] { p.bassSolo = solo.getToggleState(); };
         addAndMakeVisible (solo);
-        s[0].onDragEnd = [this] { p.build(); };
+        cabBox.addItemList ({ "Cab: 4x12 Modern", "Cab: 4x12 Vintage", "Cab: 2x12 Offen", "Cab: Eigene IR" }, 1);
+        cabBox.setSelectedId (p.cab + 1, juce::dontSendNotification);
+        cabBox.onChange = [this] { p.cab = cabBox.getSelectedId() - 1; p.loadCab(); };
+        irButton.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> ("Cab IR", juce::File(), "*.wav");
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                [this] (const juce::FileChooser& c)
+                {
+                    if (c.getResult() != juce::File() && p.loadUserIr (c.getResult())) { p.cab = 3; p.loadCab(); }
+                });
+        };
+        addAndMakeVisible (cabBox); addAndMakeVisible (irButton);
         bass.setToggleState (p.bassOn, juce::dontSendNotification);
         solo.setEnabled (p.bassOn);
         bass.onClick = [this]
@@ -375,29 +570,36 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         learn.onClick = [this]
         {
             if (! p.learning) { p.startLearning(); learn.setButtonText ("2. DI lernen: Stopp"); return; }
-            p.learning = false; learn.setButtonText ("2. DI lernen: Start"); p.build();
-            p.say (p.ready ? "Ton angepasst." : "Erst Song laden und etwas spielen.");
+            p.learning = false; learn.setButtonText ("2. DI lernen: Start"); p.match(); p.build();
+            if (! p.ready) p.say ("Erst Song laden und etwas spielen.");
         };
         for (auto* c : std::initializer_list<juce::Component*> { &load, &learn, &bass, &status }) addAndMakeVisible (c);
         if (p.learning) learn.setButtonText ("2. DI lernen: Stopp");
-        setSize (640, 480);
+        setSize (640, 570);
         startTimerHz (5);
     }
     void timerCallback() override
     {
         auto t = p.message();
         if (p.isThreadRunning()) t << " " << int (p.progress * 100) << " %";
-        else if (! s[0].isMouseButtonDown()) s[0].setValue (p.drive.load(), juce::dontSendNotification);
+        else
+        {
+            const float v[] = { p.drive, p.low, p.mid, p.treble };
+            const int at[] = { 0, 5, 6, 7 };
+            for (int i = 0; i < 4; ++i) if (! s[at[i]].isMouseButtonDown()) s[at[i]].setValue (v[i], juce::dontSendNotification);
+            cabBox.setSelectedId (p.cab + 1, juce::dontSendNotification);
+        }
         status.setText (t, juce::dontSendNotification);
     }
     void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff202328)); }
     void resized() override
     {
         auto a = getLocalBounds().reduced (18);
-        auto row = [&a] { return a.removeFromTop (44).reduced (0, 4); };
+        auto row = [&a] { return a.removeFromTop (38).reduced (0, 3); };
         load.setBounds (row()); learn.setBounds (row()); { auto r = row(); bass.setBounds (r.removeFromLeft (r.getWidth() / 2)); solo.setBounds (r); }
         wide.setBounds (row());
-        for (int i = 0; i < 5; ++i) { auto r = row(); l[i].setBounds (r.removeFromLeft (100)); s[i].setBounds (r); }
+        { auto r = row(); cabBox.setBounds (r.removeFromLeft (r.getWidth() / 2)); irButton.setBounds (r); }
+        for (int i : { 0, 5, 6, 7, 1, 2, 3, 4 }) { auto r = row(); l[i].setBounds (r.removeFromLeft (100)); s[i].setBounds (r); }
         status.setBounds (row());
     }
 };
