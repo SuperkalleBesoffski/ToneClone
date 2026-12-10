@@ -7,7 +7,7 @@ FetchContent_Declare(ort URL https://github.com/microsoft/onnxruntime/releases/d
 FetchContent_MakeAvailable(JUCE ort)
 juce_add_plugin(ToneClone PRODUCT_NAME "ToneClone" COMPANY_NAME "MyAudio"
     PLUGIN_MANUFACTURER_CODE Myau PLUGIN_CODE Tncl FORMATS VST3 VST3_CATEGORIES Fx)
-target_sources(ToneClone PRIVATE Source/Main.cpp)
+target_sources(ToneClone PRIVATE Main.cpp)
 target_compile_definitions(ToneClone PUBLIC JUCE_USE_MP3AUDIOFORMAT=1 JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(ToneClone PRIVATE juce::juce_audio_utils juce::juce_dsp PUBLIC juce::juce_recommended_config_flags)
