@@ -305,6 +305,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     std::atomic<float> progress { 0 };
     juce::CriticalSection textLock; juce::String text;
     void say (const juce::String& t) { const juce::ScopedLock sl (textLock); text = t; }
+    void say (const char* t) { say (juce::String::fromUTF8 (t)); }   // keeps umlauts intact
     juce::String message() { const juce::ScopedLock sl (textLock); return text; }
     ~ToneClone() override { stopThread (60000); cancelPendingUpdate(); }
 
@@ -464,7 +465,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     {
         const int len = captured.load();
         if (refG.empty()) return say ("Erst Song laden, dann DI lernen.");
-        if (len < N * 4) return say ("DI zu kurz. Bitte mindestens ein paar Sekunden spielen.");
+        if (len < N * 4) return say ("Song getrennt. Jetzt DI lernen (mindestens ein paar Sekunden spielen).");
         double e = 0; int cnt = 0;
         for (int i = 0; i < len; ++i) if (std::abs (di[i]) > 0.005f) { e += di[i] * di[i]; ++cnt; }
         if (cnt < N) return say ("DI zu leise: Eingangspegel pruefen, dann neu lernen.");
@@ -1249,7 +1250,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         eqCheck.onClick = [this]
         {
             const juce::ScopedLock sl (p.getCallbackLock());
-            status.setText (p.verify(), juce::dontSendNotification);
+            p.say (p.verify());
         };
         addAndMakeVisible (eqCheck);
 
@@ -1302,7 +1303,8 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
 
         for (auto* c : std::initializer_list<juce::Component*> { &load, &learn, &bass, &status }) addAndMakeVisible (c);
         if (p.learning) learn.setButtonText ("2. DI lernen: Stopp");
-        setSize (700, 830);
+        status.setMinimumHorizontalScale (0.7f);
+        setSize (1100, 590);
         startTimerHz (5);
     }
     void timerCallback() override
@@ -1343,32 +1345,39 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
     void resized() override
     {
         auto a = getLocalBounds().reduced (18);
-        auto row = [&a] { return a.removeFromTop (38).reduced (0, 3); };
-        load.setBounds (row()); learn.setBounds (row()); { auto r = row(); bass.setBounds (r.removeFromLeft (r.getWidth() / 2)); solo.setBounds (r); }
-        wide.setBounds (row());
-        { auto r = row(); cabBox.setBounds (r.removeFromLeft (r.getWidth() / 2)); irButton.setBounds (r); }
-        { auto r = row(); bDriveL.setBounds (r.removeFromLeft (100)); bDrive.setBounds (r.removeFromLeft (140));
-          bCabBox.setBounds (r); }
-        for (int k = 0; k < 3; ++k)
-        { auto r = row(); bToneL[k].setBounds (r.removeFromLeft (100)); bToneS[k].setBounds (r.removeFromLeft (140)); }
-        { auto r = row();
-          bAttL.setBounds (r.removeFromLeft (60)); bAtt.setBounds (r.removeFromLeft (70));
-          bRelL.setBounds (r.removeFromLeft (60)); bRel.setBounds (r.removeFromLeft (70));
-          bRatL.setBounds (r.removeFromLeft (50)); bRat.setBounds (r.removeFromLeft (60)); }
-        for (int i : { 0, 5, 6, 7, 1, 2, 3, 4 }) { auto r = row(); l[i].setBounds (r.removeFromLeft (100)); s[i].setBounds (r); }
-        { auto r = row(); eqAuto.setBounds (r.removeFromLeft (r.getWidth() / 2)); eqFlat.setBounds (r); }
-        { auto r = row(); eqCheck.setBounds (r.removeFromLeft (170)); }
+        status.setBounds (a.removeFromTop (44).reduced (6, 4));   // always visible, at the top
+        a.removeFromTop (8);
+        auto left = a.removeFromLeft (a.getWidth() / 2 - 10);
+        a.removeFromLeft (20);
+        auto cut = [] (juce::Rectangle<int>& col) { return col.removeFromTop (38).reduced (0, 3); };
+
+        // left column: cloning and guitar
+        load.setBounds (cut (left)); learn.setBounds (cut (left));
+        { auto r = cut (left); bass.setBounds (r.removeFromLeft (r.getWidth() / 2)); solo.setBounds (r); }
+        wide.setBounds (cut (left));
+        { auto r = cut (left); cabBox.setBounds (r.removeFromLeft (r.getWidth() / 2)); irButton.setBounds (r); }
+        for (int i : { 0, 5, 6, 7, 1, 2, 3, 4 }) { auto r = cut (left); l[i].setBounds (r.removeFromLeft (100)); s[i].setBounds (r); }
+
+        // right column: bass rig and EQ
+        { auto r = cut (a); bDriveL.setBounds (r.removeFromLeft (100)); bDrive.setBounds (r.removeFromLeft (200)); bCabBox.setBounds (r); }
+        for (int k = 0; k < 3; ++k) { auto r = cut (a); bToneL[k].setBounds (r.removeFromLeft (100)); bToneS[k].setBounds (r); }
+        { auto r = cut (a); const int w = r.getWidth() / 3;
+          auto c = r.removeFromLeft (w); bAttL.setBounds (c.removeFromLeft (50)); bAtt.setBounds (c);
+          c = r.removeFromLeft (w); bRelL.setBounds (c.removeFromLeft (50)); bRel.setBounds (c);
+          bRatL.setBounds (r.removeFromLeft (50)); bRat.setBounds (r); }
+        { auto r = cut (a); const int w = r.getWidth() / 4;
+          eqOn.setBounds (r.removeFromLeft (w)); eqAuto.setBounds (r.removeFromLeft (w));
+          eqFlat.setBounds (r.removeFromLeft (w)); eqCheck.setBounds (r); }
         for (int b = 0; b < numEq; ++b)
         {
-            auto r = row();
-            eqFreqL[b].setBounds (r.removeFromLeft (70));
-            eqFreq[b].setBounds (r.removeFromLeft (110));
-            eqQL[b].setBounds (r.removeFromLeft (16));
-            eqQ[b].setBounds (r.removeFromLeft (60));
-            eqGainL[b].setBounds (r.removeFromLeft (20));
-            eqGain[b].setBounds (r.removeFromLeft (80));
+            auto r = cut (a);
+            eqFreqL[b].setBounds (r.removeFromLeft (60));
+            eqFreq[b].setBounds (r.removeFromLeft (170));
+            eqQL[b].setBounds (r.removeFromLeft (20));
+            eqQ[b].setBounds (r.removeFromLeft (120));
+            eqGainL[b].setBounds (r.removeFromLeft (28));
+            eqGain[b].setBounds (r);
         }
-        { auto r = row(); status.setBounds (r.reduced (0, 0)); }
     }
 };
 
