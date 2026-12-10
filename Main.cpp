@@ -505,6 +505,9 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         }
 
         float best = 1.0e9f;
+        // the winner is collected here and written to the controls once, at the end
+        float pickDrive = drive.load(), pickLow = low.load(), pickMid = mid.load(), pickTreble = treble.load();
+        int pickCab = cab.load(); float pickMakeup = makeup.load();
         std::vector<float> out ((size_t) len);
         for (float g = 0.04f; g < 1.0f; g += 0.08f)
         {
@@ -546,9 +549,11 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 const float score = std::sqrt (miss) + 0.5f * juce::jmin (std::abs (blockCrestDb (y) - refCrest), 12.0f);
                 if (score < best)
                 {
-                    best = score; drive = g; cab = c; low = knob[0]; mid = knob[1]; treble = knob[2];
+                    best = score;
+                    pickDrive = g; pickCab = c;
+                    pickLow = knob[0]; pickMid = knob[1]; pickTreble = knob[2];
                     double q = 0; for (float v : y) q += v * v;
-                    makeup.store (juce::jlimit (0.05f, 4.0f, 0.16f / (float) std::sqrt (q / part + 1.0e-9)));
+                    pickMakeup = juce::jlimit (0.05f, 4.0f, 0.16f / (float) std::sqrt (q / part + 1.0e-9));
                 }
             }
         }
@@ -581,6 +586,11 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 }
             for (int b = 0; b < numEq; ++b) eq[b].gain = g[b];
         }
+
+        // hand the result over to the controls, now that the search is done
+        drive.store (pickDrive); cab.store (pickCab);
+        low.store (pickLow); mid.store (pickMid); treble.store (pickTreble);
+        makeup.store (pickMakeup);
 
         // loudness of the bands themselves is compensated, so only the shape survives
         trimIn.store (juce::jlimit (0.2f, 40.0f, trimIn.load() * std::pow (10.0f, -juce::jlimit (-6.0f, 6.0f,
@@ -1274,7 +1284,6 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
     {
         auto t = p.message();
         if (p.isThreadRunning()) t << "  " << int (p.progress * 100) << " %";
-        if (t.isEmpty()) t = "Bereit. 1. Song laden, 2. DI lernen.";
         else
         {
             const float v[] = { p.drive, p.low, p.mid, p.treble };
