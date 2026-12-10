@@ -304,13 +304,29 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     juce::AudioBuffer<float> song;
     std::atomic<float> progress { 0 };
     juce::CriticalSection textLock; juce::String text;
-    void say (const char* t) { const juce::ScopedLock sl (textLock); text = juce::String::fromUTF8 (t); }
+    void say (const juce::String& t) { const juce::ScopedLock sl (textLock); text = t; }
     juce::String message() { const juce::ScopedLock sl (textLock); return text; }
     ~ToneClone() override { stopThread (60000); cancelPendingUpdate(); }
 
     ToneClone() : Thread ("separation"), AudioProcessor (BusesProperties()
         .withInput ("In", juce::AudioChannelSet::stereo())
         .withOutput ("Out", juce::AudioChannelSet::stereo())) {}
+
+    // short report so the panel shows where the analysis stands
+    juce::String analyseState()
+    {
+        juce::String r;
+        if (refG.empty()) r << "Kein Song analysiert. ";
+        else r << "Song analysiert. ";
+        const int n = captured.load();
+        r << "DI: " << juce::String (n / juce::jmax (1, (int) diRate)) << " s, ";
+        double e = 0; int cnt = 0;
+        for (int i = 0; i < n; ++i) if (std::abs (di[i]) > 0.005f) { e += di[i] * di[i]; ++cnt; }
+        r << "Pegel " << juce::String (cnt, 0) << " Werte";
+        if (cnt < N) r << " -> zu leise. Eingang aufdrehen.";
+        else r << " -> reicht.";
+        return r;
+    }
 
     void loadReference (const juce::File& file)
     {
@@ -329,7 +345,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             juce::LagrangeInterpolator resampler;
             resampler.process (ratio, in.getReadPointer (c), song.getWritePointer (c), song.getNumSamples());
         }
-        progress = 0; say ("Trenne Instrumente");
+        progress = 0; say ("Trenne Instrumente: laeuft...");
         startThread();
     }
 
@@ -342,7 +358,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             auto level = [len] (const std::vector<float>& v)
             { double e = 0; for (float x : v) e += x * x; return (float) std::sqrt (e / len); };
             const float rms = level (stems.guitar);
-            if (rms < 0.003f) return say ("Keine Gitarre im Ausschnitt gefunden.");
+            if (rms < 0.003f) { say ("Keine Gitarre im Ausschnitt gefunden."); return; }
             float peak = 0; for (float x : stems.guitar) peak = juce::jmax (peak, std::abs (x));
             const bool hasBass = level (stems.bass) >= 0.003f;
             {
@@ -446,10 +462,11 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     void match()
     {
         const int len = captured.load();
-        if (refG.empty() || len < N * 4) return;
+        if (refG.empty()) return say ("Erst Song laden, dann DI lernen.");
+        if (len < N * 4) return say ("DI zu kurz. Bitte mindestens ein paar Sekunden spielen.");
         double e = 0; int cnt = 0;
         for (int i = 0; i < len; ++i) if (std::abs (di[i]) > 0.005f) { e += di[i] * di[i]; ++cnt; }
-        if (cnt < N) return say ("DI zu leise, bitte Eingangspegel prüfen.");
+        if (cnt < N) return say ("DI zu leise: Eingangspegel pruefen, dann neu lernen.");
         trimIn.store (juce::jlimit (0.2f, 40.0f, 0.125f / (float) std::sqrt (e / cnt)));
         int start = 0; while (start < len - N && std::abs (di[start]) < 0.02f) ++start;
         const int part = juce::jmin (len - start, (int) (diRate * 3));
@@ -1178,9 +1195,16 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         };
         learn.onClick = [this]
         {
-            if (! p.learning) { p.startLearning(); learn.setButtonText ("2. DI lernen: Stopp"); return; }
-            p.learning = false; learn.setButtonText ("2. DI lernen: Start"); p.match(); p.build();
-            if (! p.ready) p.say ("Erst Song laden und etwas spielen.");
+            if (! p.learning)
+            {
+                p.startLearning();
+                learn.setButtonText ("2. DI lernen: Stopp");
+                p.say ("Aufnahme startet: jetzt spielen, dann Stopp druecken.");
+                return;
+            }
+            p.learning = false; learn.setButtonText ("2. DI lernen: Start");
+            p.say (p.analyseState());
+            p.match(); p.build();
         };
         eqOn.setToggleState (p.eqOn, juce::dontSendNotification);
         eqOn.onClick = [this]
