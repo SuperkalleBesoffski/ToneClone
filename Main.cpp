@@ -126,6 +126,23 @@ static float crestDb (const std::vector<float>& v)
     return float (20.0 * std::log10 (peak / std::sqrt (e / juce::jmax (1, (int) v.size()) + 1.0e-12) + 1.0e-9));
 }
 
+// median crest factor over short blocks: a robust measure of how hard the signal is distorted
+static float blockCrestDb (const std::vector<float>& v)
+{
+    std::vector<float> c;
+    for (size_t p = 0; p + 2048 <= v.size(); p += 1024)
+    {
+        double e = 0; float pk = 0;
+        for (size_t i = p; i < p + 2048; ++i) { e += v[i] * v[i]; pk = juce::jmax (pk, std::abs (v[i])); }
+        const double rms = std::sqrt (e / 2048.0);
+        if (rms < 0.003) continue;
+        c.push_back (float (20.0 * std::log10 (pk / rms)));
+    }
+    if (c.empty()) return crestDb (v);
+    std::sort (c.begin(), c.end());
+    return c[c.size() / 2];
+}
+
 using Shelf = juce::dsp::IIR::ArrayCoefficients<float>;
 static std::array<float, 6> toneCoeffs (int band, double sr, float knob)   // knob 0..10, 5 = flat
 {
@@ -202,7 +219,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 newG = spectrum (stems.guitar.data(), len);
                 newB = spectrum ((hasBass ? stems.bass : stems.guitar).data(), len);
             }
-            juce::ignoreUnused (peak); refCrest = crestDb (stems.guitar);
+            juce::ignoreUnused (peak); refCrest = blockCrestDb (stems.guitar);
             say (hasBass ? "Gitarre und Bass getrennt." : "Kein Bass gefunden, nutze Gitarre für den Basston.");
             triggerAsyncUpdate();
         }
@@ -296,7 +313,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         if (cnt < N) return say ("DI zu leise, bitte Eingangspegel prüfen.");
         trimIn = juce::jlimit (0.2f, 40.0f, 0.125f / (float) std::sqrt (e / cnt));
         int start = 0; while (start < len - N && std::abs (di[start]) < 0.02f) ++start;
-        const int part = juce::jmin (len - start, (int) (diRate * 2));
+        const int part = juce::jmin (len - start, (int) (diRate * 3));
 
         const Spec target = bands (refG, refRate);
         Spec basis[3], cabs[4]; juce::AudioBuffer<float> irs[4];
@@ -321,7 +338,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
 
         float best = 1.0e9f;
         std::vector<float> out ((size_t) len);
-        for (float g = 0.05f; g < 1.0f; g += 0.1f)
+        for (float g = 0.04f; g < 1.0f; g += 0.08f)
         {
             Tight hp;
             for (int i = 0; i < len; ++i) out[i] = preamp (hp.process (di[i], diRate) * trimIn, g);
@@ -353,11 +370,12 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                     miss += d * d / 24;
                 }
                 std::vector<float> y ((size_t) part, 0.0f);
-                const int taps = juce::jmin (512, irs[c].getNumSamples());
+                const int taps = juce::jmin (384, irs[c].getNumSamples());
                 const float* h = irs[c].getReadPointer (0);
                 for (int i = 0; i < part; ++i)
                     for (int t = 0; t < taps && t <= i; ++t) y[i] += h[t] * out[start + i - t];
-                const float score = std::sqrt (miss) + 0.7f * std::abs (crestDb (y) - refCrest);
+                // tone error (dB) + distortion error: block crest of the song's guitar vs. ours
+                const float score = std::sqrt (miss) + 0.5f * juce::jmin (std::abs (blockCrestDb (y) - refCrest), 12.0f);
                 if (score < best)
                 {
                     best = score; drive = g; cab = c; low = knob[0]; mid = knob[1]; treble = knob[2];
