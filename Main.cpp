@@ -451,7 +451,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         double e = 0; int cnt = 0;
         for (int i = 0; i < len; ++i) if (std::abs (di[i]) > 0.005f) { e += di[i] * di[i]; ++cnt; }
         if (cnt < N) return say ("DI zu leise, bitte Eingangspegel prüfen.");
-        trimIn = juce::jlimit (0.2f, 40.0f, 0.125f / (float) std::sqrt (e / cnt));
+        trimIn.store (juce::jlimit (0.2f, 40.0f, 0.125f / (float) std::sqrt (e / cnt)));
         int start = 0; while (start < len - N && std::abs (di[start]) < 0.02f) ++start;
         const int part = juce::jmin (len - start, (int) (diRate * 3));
 
@@ -485,7 +485,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         }
         Spec src24 = bands (spectrum (di.data(), len), diRate);
         {   // the eq follows the amp tone stack, so the same filters are taken into account here
-            const float knobs[3] = { low, mid, treble };
+            const float knobs[3] = { low.load(), mid.load(), treble.load() };
             juce::dsp::IIR::Filter<float> f[3];
             std::vector<float> t ((size_t) len, 0.0f);
             for (int k = 0; k < 3; ++k)
@@ -549,7 +549,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 {
                     best = score; drive = g; cab = c; low = knob[0]; mid = knob[1]; treble = knob[2];
                     double q = 0; for (float v : y) q += v * v;
-                    makeup = juce::jlimit (0.05f, 4.0f, 0.16f / (float) std::sqrt (q / part + 1.0e-9));
+                    makeup.store (juce::jlimit (0.05f, 4.0f, 0.16f / (float) std::sqrt (q / part + 1.0e-9)));
                 }
             }
         }
@@ -584,8 +584,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         }
 
         // loudness of the bands themselves is compensated, so only the shape survives
-        trimIn = juce::jlimit (0.2f, 40.0f, trimIn * std::pow (10.0f, -juce::jlimit (-6.0f, 6.0f,
-                                    (eq[0].gain + eq[1].gain + eq[2].gain + eq[3].gain + eq[4].gain) / 5.0f) / 20.0f));
+        trimIn.store (juce::jlimit (0.2f, 40.0f, trimIn.load() * std::pow (10.0f, -juce::jlimit (-6.0f, 6.0f,
+                                    (eq[0].gain + eq[1].gain + eq[2].gain + eq[3].gain + eq[4].gain) / 5.0f) / 20.0f)));
         eqActive = true;
 
         // ------------------------------------------------------------------ bass rig
@@ -600,7 +600,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     // same analysis, so the fit can be judged without guessing by ear.
     juce::String verify()
     {
-        const int len = captured;
+        const int len = captured.load();
         if (refG.empty() || len < N * 4) return "Erst Ton klonen.";
         const Spec ref = bands (refG, refRate);
         const int part = juce::jmin (len, (int) (diRate * 3));
@@ -674,7 +674,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     // ------------------------------- bass rig: tuned for modern rock and metal bass
     void designBass()
     {
-        if (refB.empty() || captured < N * 4) return;
+        if (refB.empty() || captured.load() < N * 4) return;
 
         // 1. octaver, input trim and peak level
         std::vector<float> oct ((size_t) captured, 0.0f);
@@ -686,12 +686,13 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         for (int i = 0; i < captured; ++i) if (std::abs (di[i]) > 0.005f) { e += di[i] * di[i]; ++cnt; }
         if (cnt < N) return;
         trimBass = juce::jlimit (0.2f, 40.0f, 0.125f / (float) std::sqrt (e / cnt));
-        float pk = 0; for (int i = 0; i < captured; ++i) pk = juce::jmax (pk, std::abs (oct[i] * trimBass));
-        bLevel = juce::jmax (1.0e-6f, pk);
+        float pk = 0; for (int i = 0; i < captured.load(); ++i) pk = juce::jmax (pk, std::abs (oct[i] * trimBass));
+        bLevel.store (juce::jmax (1.0e-6f, pk));
 
         // 2. analyse the song's bass and our own signal on the same grid
         bassBands.buildGrid();
-        const int part = juce::jmin (captured, (int) (diRate * 5));
+        const int have = captured.load();
+        const int part = juce::jmin (have, (int) (diRate * 5));
         std::vector<float> pre ((size_t) part, 0.0f);
         for (int i = 0; i < part; ++i) pre[i] = oct[i] * trimBass;
         const Spec ref = bassBands.of (refB, refRate);
@@ -711,13 +712,13 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             const float sc = std::abs (blockCrestDb (test) - refC);
             if (sc < bestScore) { bestScore = sc; bestD = d; }
         }
-        bassDrive = bestD;
+        bassDrive.store (bestD);
         for (int i = 0; i < part; ++i) test[i] = bassPre (pre[i], bestD);
 
         // 4. tone stack, fixed voicing: the low stays tight, the mids carry the definition
         {
             const float v[3] = { 3.2f, 6.4f, 5.4f };
-            for (int k = 0; k < 3; ++k) bTone[k] = v[k];
+            for (int k = 0; k < 3; ++k) bTone[k].store (v[k]);
         }
         std::vector<float> voiced ((size_t) part);
         {
@@ -803,20 +804,21 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             double q = 0; for (float v : y) q += v * v;
             double s = 0; for (int i = 0; i < part; ++i) s += voiced[i] * voiced[i];
             const float g2 = (float) std::sqrt (q / (s + 1.0e-12));
-            bassMakeup = juce::jlimit (0.05f, 8.0f, g2);
+            bassMakeup.store (juce::jlimit (0.05f, 8.0f, g2));
             bassLoud = (float) juce::jlimit (0.05f, 4.0f, 0.12 / std::sqrt (q / part + 1.0e-9));
         }
 
         // 8. balance of the three low bands, measured over the same piece the rig was designed on
         {
-            const int part2 = juce::jmin (captured, (int) (diRate * 5));
+            const int have2 = captured.load();
+            const int part2 = juce::jmin (have2, (int) (diRate * 5));
             std::vector<float> in ((size_t) part2, 0.0f), fin ((size_t) part2, 0.0f), fen ((size_t) part2, 0.0f);
             for (int i = 0; i < part2; ++i) in[i] = oct[i] * trimBass;
             {
                 juce::dsp::IIR::Filter<float> f[3], hp;
                 hp.coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowPass (diRate, 45.0f, 0.7f));
                 for (int k = 0; k < 3; ++k)
-                    f[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, diRate, bTone[k]));
+                    f[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, diRate, bTone[k].load()));
                 for (int i = 0; i < part2; ++i)
                 {
                     float v = bassPre (in[i], bassDrive);
