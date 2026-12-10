@@ -849,7 +849,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 }
                 (void) band;
                 const float g = (float) std::sqrt ((ene[k] + 1.0e-12) / (enf[k] + 1.0e-12));
-                gBand[k] = juce::jlimit (0.3f, 3.0f, g);
+                gBand[k].store (juce::jlimit (0.3f, 3.0f, g));
             }
         }
 
@@ -861,7 +861,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         }
         loadBassCab();
         // every low band is pushed to the same level, so one note is not louder than the next
-        for (int k = 0; k < numBassLow; ++k) gBand[k] = juce::jlimit (0.3f, 3.0f, gBand[k]);
+        for (int k = 0; k < numBassLow; ++k)
+            gBand[k].store (juce::jlimit (0.3f, 3.0f, gBand[k].load()));
     }
 
     const std::vector<float>& stemsBass() const { return refBFull; }
@@ -927,7 +928,6 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             tone[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, sr, 5.0f));
             tone[k].reset();
         }
-        eqRate = sr;
         eqHp.coefficients = new juce::dsp::IIR::Coefficients<float> (bandCoeffs (sr, 45.0f));
         eqHp.reset();
         for (int b = 0; b < numEq; ++b)
