@@ -26,9 +26,19 @@ static Spec spectrum (const float* x, int len)
 
 static float saturate (float x, float drive)
 {
-    const float g = 1.0f + drive * 30.0f;
-    return std::tanh (x * g) / std::tanh (g * 0.5f) * 0.5f;
+    const float g = 1.0f + drive * 8.0f;
+    return std::tanh (x * g) / std::sqrt (g);
 }
+
+struct Tight   // 120 Hz high-pass before the distortion keeps the low end defined
+{
+    float lp = 0;
+    float process (float x, double sr)
+    {
+        lp += (1.0f - std::exp (float (-750.0 / sr))) * (x - lp);
+        return x - lp;
+    }
+};
 
 struct Octaver   // one octave down: two crossfading delay taps
 {
@@ -61,7 +71,7 @@ struct Octaver   // one octave down: two crossfading delay taps
 
 struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
 {
-    std::atomic<float> drive { 0.3f }, guitarGain { 1.0f }, bassGain { 0.8f };
+    std::atomic<float> drive { 0.15f }, guitarGain { 1.0f }, bassGain { 0.8f };
     std::atomic<float> guitarPan { 0.0f }, bassPan { 0.0f };
     std::vector<float> delayLine; size_t delayPos = 0;
     std::atomic<bool> bassSolo { false }, wide { false }, bassOn { false }, learning { false }, ready { false };
@@ -69,7 +79,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     std::vector<float> di;
     Spec refG, refB, newG, newB; double refRate = 44100, rate = 44100, diRate = 44100;
     juce::dsp::Convolution guitarEq, bassEq;
-    Octaver octaver;
+    Octaver octaver; Tight tight; float envelope = 0;
     juce::AudioBuffer<float> bass;
 
     juce::AudioBuffer<float> song;
@@ -121,7 +131,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 newG = spectrum (stems.guitar.data(), len);
                 newB = spectrum ((hasBass ? stems.bass : stems.guitar).data(), len);
             }
-            drive = juce::jlimit (0.0f, 1.0f, (20.0f - juce::Decibels::gainToDecibels (peak / rms)) / 12.0f);
+            drive = juce::jlimit (0.0f, 0.6f, (17.0f - juce::Decibels::gainToDecibels (peak / rms)) / 14.0f);
             say (hasBass ? "Gitarre und Bass getrennt." : "Kein Bass gefunden, nutze Gitarre für den Basston.");
             triggerAsyncUpdate();
         }
@@ -149,8 +159,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         {
             const double hz = b * rate / N, pos = juce::jmin (hz * N / refRate, double (N / 2 - 1));
             const int i = (int) pos; const float fr = float (pos - i);
-            const float weight = isBass ? float (1.0 / (1.0 + std::pow (hz / 2500.0, 4.0)))
-                                        : float (1.0 / (1.0 + std::pow (70.0 / (hz + 1.0), 4.0)));
+            const float weight = isBass ? float (1.0 / (1.0 + std::pow (hz / 2500.0, 4.0) + std::pow (40.0 / (hz + 1.0), 4.0)))
+                                        : float (1.0 / (1.0 + std::pow (90.0 / (hz + 1.0), 4.0)));
             target[b] = (ref[i] * (1 - fr) + ref[i + 1] * fr) * weight;
         }
         double in = 0, out = 0;
@@ -162,12 +172,19 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             gain[b] = (float) std::sqrt (t / s);
         }
         for (int b = 0; b <= N / 2; ++b) { in += src[b]; out += src[b] * gain[b] * gain[b]; }
-        const float norm = (float) std::sqrt (in / (out + 1.0e-12));
+        float norm = (float) std::sqrt (in / (out + 1.0e-12));
+        double limited = 0;   // level check again with the boost limit applied
+        for (int b = 0; b <= N / 2; ++b)
+        {
+            const float h = juce::jlimit (0.06f, 4.0f, gain[b] * norm);
+            limited += src[b] * h * h;
+        }
+        const float trim = juce::jmin (1.0f, (float) std::sqrt (in / (limited + 1.0e-12)));
 
         juce::dsp::FFT fft (order);
         std::vector<juce::dsp::Complex<float>> a (N), c (N);
         for (int k = 0; k < N; ++k)
-            a[k] = std::log (juce::jlimit (0.06f, 8.0f, gain[k <= N / 2 ? k : N - k] * norm));
+            a[k] = std::log (juce::jlimit (0.06f, 4.0f, gain[k <= N / 2 ? k : N - k] * norm) * trim);
         fft.perform (a.data(), c.data(), true);
         for (int n = 1; n < N; ++n) c[n] *= n < N / 2 ? 2.0f : (n == N / 2 ? 1.0f : 0.0f);
         fft.perform (c.data(), a.data(), false);
@@ -194,11 +211,11 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             len = (int) src.size();
         }
         std::vector<float> g ((size_t) len), o ((size_t) len);
-        Octaver oct; oct.prepare (rate);
+        Octaver oct; oct.prepare (rate); Tight hp;
         for (int i = 0; i < len; ++i)
         {
-            g[i] = saturate (src[(size_t) i], drive);
-            o[i] = saturate (oct.process (src[(size_t) i]), drive * 0.4f);
+            g[i] = saturate (hp.process (src[(size_t) i], rate), drive);
+            o[i] = saturate (oct.process (src[(size_t) i]), drive * 0.15f);
         }
         using C = juce::dsp::Convolution;
         guitarEq.loadImpulseResponse (design (spectrum (g.data(), len), false), rate, C::Stereo::no, C::Trim::no, C::Normalise::no);
@@ -232,8 +249,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         for (int i = 0; i < n; ++i)
         {
             if (learning && captured < (int) di.size()) di[(size_t) captured++] = x[i];
-            y[i] = saturate (octaver.process (x[i]), drive * 0.4f);
-            x[i] = saturate (x[i], drive);
+            y[i] = saturate (octaver.process (x[i]), drive * 0.15f);
+            x[i] = saturate (tight.process (x[i], rate), drive);
         }
         if (ready)
         {
@@ -251,12 +268,22 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             const float late = delayLine[delayPos];
             delayLine[delayPos] = g;
             delayPos = (delayPos + 1) % delayLine.size();
-            if (! stereo) { x[i] = g + b; continue; }
+            if (! stereo) { x[i] = limit (0.5f * (g + b), 0.0f).first; continue; }
             const float gl = wide ? g    : g * (1.0f - juce::jmax (0.0f, gp));
             const float gr = wide ? late : g * (1.0f + juce::jmin (0.0f, gp));
-            x[i]     = gl + b * (1.0f - juce::jmax (0.0f, bp));
-            right[i] = gr + b * (1.0f + juce::jmin (0.0f, bp));
+            const auto lr = limit (0.5f * (gl + b * (1.0f - juce::jmax (0.0f, bp))),
+                                   0.5f * (gr + b * (1.0f + juce::jmin (0.0f, bp))));
+            x[i] = lr.first; right[i] = lr.second;
         }
+    }
+
+    // peak limiter: the output never goes above -1 dBFS
+    std::pair<float, float> limit (float l, float r)
+    {
+        const float release = std::exp (float (-1.0 / (0.15 * rate)));
+        envelope = juce::jmax (std::abs (l), std::abs (r), envelope * release);
+        const float k = envelope > 0.89f ? 0.89f / envelope : 1.0f;
+        return { l * k, r * k };
     }
 
     void getStateInformation (juce::MemoryBlock& dest) override
