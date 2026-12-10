@@ -3,6 +3,7 @@
 #include "Separator.h"
 
 constexpr int order = 11, N = 1 << order;
+constexpr int numBands24 = 24;    // analysis bands, used by BandSet, eqBandShape and bandGain()
 using Spec = std::vector<float>;   // average power per bin, N/2+1 values
 
 static Spec spectrum (const float* x, int len)
@@ -181,7 +182,6 @@ static std::array<float, 6> toneCoeffs (int band, double sr, float knob)   // kn
 // ---------------------------------------------------------------- matching EQ
 constexpr int numEq = 5;          // low shelf, 3 bells, high shelf
 constexpr int numEqTone = 3;      // amp style tone stack, active only while eqOn
-constexpr int numBands24 = 24;    // analysis bands used by bandGain()
 constexpr int numBassEq = 6;      // bass EQ: low shelf, 4 bells, high shelf
 constexpr int numBassLow = 3;     // low band split for the compressor
 constexpr double bassCross[2] = { 90.0, 220.0 };
@@ -202,12 +202,11 @@ static void shapeOnGrid (const std::vector<float>& hz, bool shelf, float freq, f
 {
     std::vector<float> dbp (hz.size());
     const double rate = 1.0e6;   // the same curve, evaluated on the analysis grid
-    const double rate = 1.0e6;   // same curve as the audio path, evaluated on the analysis grid
     auto co = shelf ? Shelf::makeLowShelf (rate, juce::jlimit (20.0f, 400.0f, freq), 0.7f, 2.0f)
                     : Shelf::makePeakFilter (rate, juce::jlimit (30.0f, 12000.0f, freq), juce::jlimit (0.3f, 4.0f, q), 2.0f);
     juce::dsp::IIR::Coefficients<float> c (co);
     for (size_t i = 0; i < hz.size(); ++i)
-        dbp[i] = (float) juce::Decibels::gainToDecibels (c.getMagnitudeForFrequency (bin[i] * 2.0, rate));
+        dbp[i] = (float) juce::Decibels::gainToDecibels (c.getMagnitudeForFrequency (hz[i], rate));
     const float sc = std::abs (gain) > 1.0e-6f ? gain / 6.02f : 0.0f;
     for (size_t i = 0; i < hz.size(); ++i) db[i] = dbp[i] * sc;
 }
@@ -446,7 +445,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     // set gain, EQ and cab so that the learned DI comes close to the song's guitar
     void match()
     {
-        const int len = captured;
+        const int len = captured.load();
         if (refG.empty() || len < N * 4) return;
         double e = 0; int cnt = 0;
         for (int i = 0; i < len; ++i) if (std::abs (di[i]) > 0.005f) { e += di[i] * di[i]; ++cnt; }
@@ -610,7 +609,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         juce::dsp::Oversampling<float> osp (1, 2, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR);
         osp.initProcessing ((size_t) part);
         {
-            juce::dsp::AudioBlock<float> blk (tmp.data(), 1, (size_t) part);
+            float* chans[1] = { tmp.data() };
+            juce::dsp::AudioBlock<float> blk (chans, 1, (size_t) part);
             auto up = osp.processSamplesUp (blk);
             for (size_t i = 0; i < up.getNumSamples(); ++i) up.setSample (0, (int) i, preamp (up.getSample (0, (int) i), drive));
             osp.processSamplesDown (blk);
@@ -619,9 +619,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         juce::dsp::IIR::Filter<float> t[3];
         for (int k = 0; k < 3; ++k)
         {
-            juce::dsp::IIR::Filter<float> f;
-            f.coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, diRate, knobs[k]));
-            t[k] = f;
+            t[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, diRate, knobs[k]));
+            t[k].reset();
         }
         for (int i = 0; i < part; ++i)
         {
@@ -730,6 +729,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
 
         // 5. cab: pick the one that gets closest to the song, with the EQ switched off
         int bestCab = 0; float bestCabScore = 1.0e9f; std::vector<float> bestIr;
+        { double sr0; auto ir0 = cabIr (0, sr0);
+          bestIr.assign (ir0.getReadPointer (0), ir0.getReadPointer (0) + ir0.getNumSamples()); }
         const int numCabs = userIr.getNumSamples() > 0 ? 4 : 3;
         for (int c = 0; c < numCabs; ++c)
         {
@@ -742,7 +743,11 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             Spec got = bassBands.of (spectrum (y.data(), part), diRate);
             float off = 0; for (int i = 0; i < numBands24; ++i) off += (ref[i] - got[i]) / numBands24;
             float miss = 0; for (int i = 0; i < numBands24; ++i) { const float d = ref[i] - got[i] - off; miss += d * d; }
-            if (miss < bestCabScore) { bestCabScore = miss; bestCab = c; bestIr = ir; }
+            if (miss < bestCabScore)
+            {
+                bestCabScore = miss; bestCab = c;
+                bestIr.assign (ir.getReadPointer (0), ir.getReadPointer (0) + ir.getNumSamples());
+            }
         }
         bCab = bestCab;
 
@@ -751,9 +756,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             std::vector<float> tgt ((size_t) numBands24, 0.0f);
             const std::vector<float> sh = bassVoicing (bassBands.hz);
             {
-                double sr; auto ir = bestIr;
-                const int taps = juce::jmin (512, ir.getNumSamples());
-                const float* h = ir.getReadPointer (0);
+                const int taps = juce::jmin (512, (int) bestIr.size());
+                const float* h = bestIr.data();
                 std::vector<float> y ((size_t) part, 0.0f);
                 for (int i = 0; i < part; ++i)
                     for (int t = 0; t < taps && t <= i; ++t) y[i] += h[t] * voiced[i - t];
@@ -786,8 +790,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             // 7. makeup: put the result back at the level of the input
             std::vector<float> y ((size_t) part, 0.0f);
             {
-                const int taps = juce::jmin (512, bestIr.getNumSamples());
-                const float* h = bestIr.getReadPointer (0);
+                const int taps = juce::jmin (512, (int) bestIr.size());
+                const float* h = bestIr.data();
                 juce::dsp::IIR::Filter<float> f[numBassEq];
                 for (int b = 0; b < numBassEq; ++b)
                 { f[b].coefficients = new juce::dsp::IIR::Coefficients<float> (bassEqCoeffs (b, beq[b], diRate)); f[b].reset(); }
@@ -805,7 +809,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             double s = 0; for (int i = 0; i < part; ++i) s += voiced[i] * voiced[i];
             const float g2 = (float) std::sqrt (q / (s + 1.0e-12));
             bassMakeup.store (juce::jlimit (0.05f, 8.0f, g2));
-            bassLoud = (float) juce::jlimit (0.05f, 4.0f, 0.12 / std::sqrt (q / part + 1.0e-9));
+            const float loud = (float) (0.12 / std::sqrt (q / part + 1.0e-9));
+            bassLoud = juce::jlimit (0.05f, 4.0f, loud);
         }
 
         // 8. balance of the three low bands, measured over the same piece the rig was designed on
@@ -908,7 +913,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     void build()
     {
         loadCab();
-        const int len = captured;
+        const int len = captured.load();
         if (refB.empty() || len < N * 4) return;
         std::vector<float> o ((size_t) len);
         Octaver oct; oct.prepare (diRate);
