@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.22)
+project(ToneClone VERSION 0.1.0)
+set(CMAKE_CXX_STANDARD 17)
+include(FetchContent)
+FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 9.0.7 GIT_SHALLOW TRUE)
+FetchContent_Declare(ort URL https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-win-x64-1.24.2.zip)
+FetchContent_MakeAvailable(JUCE ort)
+juce_add_plugin(ToneClone PRODUCT_NAME "ToneClone" COMPANY_NAME "MyAudio"
+    PLUGIN_MANUFACTURER_CODE Myau PLUGIN_CODE Tncl FORMATS VST3 VST3_CATEGORIES Fx)
+target_sources(ToneClone PRIVATE Source/Main.cpp)
+target_compile_definitions(ToneClone PUBLIC JUCE_USE_MP3AUDIOFORMAT=1 JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(ToneClone PRIVATE juce::juce_audio_utils juce::juce_dsp PUBLIC juce::juce_recommended_config_flags)
+target_include_directories(ToneClone PRIVATE ${ort_SOURCE_DIR}/include)
+if(MSVC)
+    target_compile_options(ToneClone PRIVATE /utf-8)
+endif()
