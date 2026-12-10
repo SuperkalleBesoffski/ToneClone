@@ -276,7 +276,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     Spec refG, refB, newG, newB; std::vector<float> newBb; BandSet bassBands;
     double refRate = 44100, rate = 44100, diRate = 44100;
     juce::dsp::Convolution guitarEq, bassEq;
-    Octaver octaver; Tight tight; float envelope = 0;
+    Octaver octaver, octBass; Tight tight; float envelope = 0;
     std::atomic<float> low { 5 }, mid { 5 }, treble { 5 }, trimIn { 1 }, makeup { 0.3f };
     std::atomic<int> cab { 0 }; float refCrest = 12;
     juce::AudioBuffer<float> userIr; double userIrRate = 44100; juce::String userIrPath;
@@ -927,7 +927,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     {
         rate = sr;
         const juce::dsp::ProcessSpec spec { sr, (juce::uint32) block, 1 };
-        guitarEq.prepare (spec); bassEq.prepare (spec); octaver.prepare (sr);
+        guitarEq.prepare (spec); bassEq.prepare (spec); octaver.prepare (sr); octBass.prepare (sr);
         bass.setSize (1, block);
         os.initProcessing ((size_t) block); os.reset();
         for (int k = 0; k < 3; ++k)
@@ -985,7 +985,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         for (int i = 0; i < n; ++i)
         {
             if (learning && captured < (int) di.size()) di[(size_t) captured++] = x[i];
-            y[i] = x[i];
+            y[i] = octBass.process (x[i]);   // one octave down, before the bass rig
             x[i] = tight.process (x[i], rate) * trimIn;
         }
         juce::dsp::AudioBlock<float> gb (&x, 1, (size_t) n), bb (&y, 1, (size_t) n);
@@ -1273,7 +1273,8 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
     void timerCallback() override
     {
         auto t = p.message();
-        if (p.isThreadRunning()) t << " " << int (p.progress * 100) << " %";
+        if (p.isThreadRunning()) t << "  " << int (p.progress * 100) << " %";
+        if (t.isEmpty()) t = "Bereit. 1. Song laden, 2. DI lernen.";
         else
         {
             const float v[] = { p.drive, p.low, p.mid, p.treble };
@@ -1298,7 +1299,13 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         }
         status.setText (t, juce::dontSendNotification);
     }
-    void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff202328)); }
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xff202328));
+        auto r = status.getBounds().expanded (6, 2);
+        g.setColour (juce::Colour (0xff2c3038));
+        g.fillRoundedRectangle (r.toFloat(), 4.0f);
+    }
     void resized() override
     {
         auto a = getLocalBounds().reduced (18);
@@ -1327,7 +1334,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
             eqGainL[b].setBounds (r.removeFromLeft (20));
             eqGain[b].setBounds (r.removeFromLeft (80));
         }
-        status.setBounds (row());
+        { auto r = row(); status.setBounds (r.reduced (0, 0)); }
     }
 };
 
