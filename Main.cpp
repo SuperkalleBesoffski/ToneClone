@@ -50,31 +50,68 @@ struct Tight   // in front of the distortion: adjustable low cut and mid boost
     }
 };
 
-struct Octaver   // one octave down: two crossfading delay taps
+struct Octaver   // compressor -> pitch detection -> pitch synchronous octave down
 {
-    std::vector<float> buf; int w = 0; float pos = 0, window = 1, lp1 = 0, lp2 = 0, k = 0;
+    std::vector<float> buf, low, frame, diff;
+    size_t w = 0, lw = 0; int dec = 4, count = 0, hop = 480, tick = 0;
+    float phase = 0, window = 1000, wanted = 1000, env = 0, lp1 = 0, lp2 = 0, k = 0, att = 0, rel = 0;
+    double fs = 48000;
     void prepare (double sr)
     {
-        window = float (0.04 * sr); buf.assign ((size_t) window + 4, 0.0f); w = 0; pos = 0;
-        k = 1.0f - std::exp (float (-juce::MathConstants<double>::twoPi * 500.0 / sr));
+        fs = sr; dec = std::max (1, int (sr / 12000.0 + 0.5)); hop = int (sr * 0.01);
+        buf.assign (size_t (sr * 0.1), 0.0f); low.assign (512, 0.0f); frame.assign (512, 0.0f); diff.assign (256, 0.0f);
+        w = lw = 0; count = tick = 0; phase = env = lp1 = lp2 = 0; window = wanted = float (sr * 0.04);
+        k = 1.0f - std::exp (float (-6.2831853 * 700.0 / sr));
+        att = 1.0f - std::exp (float (-1.0 / (0.002 * sr))); rel = std::exp (float (-1.0 / (0.12 * sr)));
+    }
+    void detect()   // YIN on the decimated signal, 65 to 700 Hz
+    {
+        for (size_t i = 0; i < 512; ++i) frame[i] = low[(lw + i) & 511];
+        const double rate = fs / dec;
+        const int lo = int (rate / 700.0), hi = std::min (250, int (rate / 65.0)), len = 256;
+        double sum = 0; int found = 0;
+        for (int lag = 1; lag <= hi; ++lag)
+        {
+            float d = 0;
+            for (int i = 512 - len; i < 512; ++i) { const float e = frame[(size_t) i] - frame[(size_t) (i - lag)]; d += e * e; }
+            sum += d;
+            diff[(size_t) lag] = sum > 0 ? float (d * lag / sum) : 1.0f;
+            if (lag > lo + 1 && diff[(size_t) lag - 1] < 0.15f && diff[(size_t) lag] > diff[(size_t) lag - 1]) { found = lag - 1; break; }
+        }
+        if (found == 0) return;   // unclear (chord, noise): keep the last note
+        const float a = diff[(size_t) found - 1], b = diff[(size_t) found], c = diff[(size_t) found + 1];
+        const float bend = a - 2 * b + c;
+        const float period = (float (found) + (bend > 1.0e-9f ? 0.5f * (a - c) / bend : 0.0f)) * float (dec);
+        // both taps are half a window apart, so a window of 2 * n periods keeps them in phase
+        const float n = std::max (1.0f, std::floor (float (fs * 0.036) / (2.0f * period) + 0.5f));
+        wanted = 2.0f * n * period;
     }
     float process (float x)
     {
-        lp1 += k * (x - lp1); lp2 += k * (lp1 - lp2);        // keep mainly fundamentals
-        const int size = (int) buf.size();
-        buf[(size_t) w] = lp2;
+        // even out the picking before shifting; very quiet input (noise) is not lifted
+        const float a = std::abs (x);
+        env = a > env ? env + att * (a - env) : a + rel * (env - a);
+        float g = std::pow (0.1f / std::max (env, 0.01f), 0.65f);
+        if (env < 0.006f) g *= env / 0.006f;
+        lp1 += k * (x * g - lp1); lp2 += k * (lp1 - lp2);
+        if (++count >= dec) { count = 0; low[lw & 511] = lp2; ++lw; }
+        if (++tick >= hop) { tick = 0; detect(); }
+
+        window += std::max (-0.5f, std::min (0.5f, wanted - window));
+        const size_t size = buf.size();
+        buf[w] = lp2;
         float out = 0;
         for (float off : { 0.0f, 0.5f })
         {
-            const float d = std::fmod (pos + off * window, window);
-            float r = float (w) - d; if (r < 0) r += float (size);
-            const int i = int (r); const float fr = r - float (i);
-            const float s = buf[(size_t) (i % size)] * (1 - fr) + buf[(size_t) ((i + 1) % size)] * fr;
-            const float a = std::sin (juce::MathConstants<float>::pi * d / window);
-            out += s * a * a;
+            float p = phase + off; if (p >= 1.0f) p -= 1.0f;
+            float r = float (w) - p * window - 1.0f; if (r < 0) r += float (size);
+            const size_t i = size_t (r); const float fr = r - float (i);
+            const float s = buf[i % size] * (1 - fr) + buf[(i + 1) % size] * fr;
+            const float h = std::sin (3.14159265f * p);
+            out += s * h * h;
         }
         w = (w + 1) % size;
-        pos = std::fmod (pos + 0.5f, window);
+        phase += 0.5f / window; if (phase >= 1.0f) phase -= 1.0f;
         return out;
     }
 };
@@ -106,6 +143,22 @@ static juce::AudioBuffer<float> builtInCab (int type, double sr)
         const double f = juce::jmax (10.0, b * sr / N);
         mag[b] = float (bump (f, c[1], 4.0) * bump (f, 450.0, -3.0) * bump (f, c[2], 5.0)
                         / std::sqrt ((1.0 + std::pow (c[0] / f, 6.0)) * (1.0 + std::pow (f / c[3], 8.0))));
+    }
+    return minPhase (mag);
+}
+
+static juce::AudioBuffer<float> builtInBassCab (int type, double sr)
+{
+    // low cut, low resonance, presence, high cut (Hz): modern, vintage, warm
+    const double p[3][4] = { { 38, 80, 2500, 5500 }, { 45, 100, 1500, 3500 }, { 35, 70, 900, 2500 } };
+    const auto& c = p[type];
+    Spec mag (N / 2 + 1);
+    auto bump = [] (double f, double at, double db) { const double o = std::log2 (f / at); return std::pow (10.0, db / 20.0 * std::exp (-o * o)); };
+    for (int b = 0; b <= N / 2; ++b)
+    {
+        const double f = juce::jmax (10.0, b * sr / N);
+        mag[b] = float (bump (f, c[1], 2.0) * bump (f, c[2], 3.0)
+                        / std::sqrt ((1.0 + std::pow (c[0] / f, 4.0)) * (1.0 + std::pow (f / c[3], 6.0))));
     }
     return minPhase (mag);
 }
@@ -300,7 +353,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     std::atomic<float> bAttack { 12 }, bRelease { 140 }, bRatio { 3.5f };
     float envBand[numBassLow] = {}; std::atomic<float> gBand[numBassLow] { { 1 }, { 1 }, { 1 } };
     std::atomic<float> bLevel { 0 }, gReduce[numBassLow];
-    float trimBass = 1, bassLoud = 0.5f;
+    float trimBass = 1, bassThr = 0.2f;
     const float bassRes[numBassLow] = { 130.0f, 330.0f, 900.0f };
     juce::dsp::Convolution bassCab; std::atomic<int> bCab { 0 };
     std::vector<float> refBFull; std::vector<float> bassMix;
@@ -829,12 +882,12 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
 
         // 5. cab: pick the one that gets closest to the song, with the EQ switched off
         int bestCab = 0; float bestCabScore = 1.0e9f; std::vector<float> bestIr;
-        { double sr0; auto ir0 = cabIr (0, sr0);
+        { double sr0; auto ir0 = bassCabIr (0, sr0);
           bestIr.assign (ir0.getReadPointer (0), ir0.getReadPointer (0) + ir0.getNumSamples()); }
         const int numCabs = userIr.getNumSamples() > 0 ? 4 : 3;
         for (int c = 0; c < numCabs; ++c)
         {
-            double sr; auto ir = cabIr (c, sr);
+            double sr; auto ir = bassCabIr (c, sr);
             const int taps = juce::jmin (512, ir.getNumSamples());
             const float* h = ir.getReadPointer (0);
             std::vector<float> y ((size_t) part, 0.0f);
@@ -910,54 +963,9 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             const float g2 = (float) std::sqrt (q / (s + 1.0e-12));
             bassMakeup.store (juce::jlimit (0.05f, 8.0f, g2));
             const float loud = (float) (0.12 / std::sqrt (q / part + 1.0e-9));
-            bassLoud = juce::jlimit (0.05f, 4.0f, loud);
-        }
-
-        // 8. balance of the three low bands, measured over the same piece the rig was designed on
-        {
-            const int have2 = captured.load();
-            const int part2 = juce::jmin (have2, (int) (diRate * 5));
-            std::vector<float> in ((size_t) part2, 0.0f), fin ((size_t) part2, 0.0f), fen ((size_t) part2, 0.0f);
-            for (int i = 0; i < part2; ++i) in[i] = oct[i] * trimBass;
-            {
-                juce::dsp::IIR::Filter<float> f[3], hp;
-                hp.coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowPass (diRate, 45.0f, 0.7f));
-                for (int k = 0; k < 3; ++k)
-                    f[k].coefficients = new juce::dsp::IIR::Coefficients<float> (toneCoeffs (k, diRate, bTone[k].load()));
-                for (int i = 0; i < part2; ++i)
-                {
-                    float v = bassPre (in[i], bassDrive);
-                    v = hp.processSample (v);
-                    for (int k = 0; k < 3; ++k) v = f[k].processSample (v);
-                    fin[i] = v;
-                }
-                fen = fin;
-                juce::dsp::IIR::Filter<float> bq[numBassEq];
-                for (int b = 0; b < numBassEq; ++b)
-                    bq[b].coefficients = new juce::dsp::IIR::Coefficients<float> (bassEqCoeffs (b, beq[b], diRate));
-                for (int i = 0; i < part2; ++i)
-                    for (int b = 0; b < numBassEq; ++b) fen[i] = bq[b].processSample (fen[i]);
-            }
-            double ene[numBassLow] = {}, enf[numBassLow] = {};
-            for (int k = 0; k < numBassLow; ++k)
-            {
-                float lp[2] = {}, band = 0;
-                juce::dsp::IIR::Filter<float> lo, hi;
-                lo.coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowPass (diRate, bassCross[juce::jmin (k, 1)], 0.7f));
-                hi.coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowPass (diRate, bassCross[k], 0.7f));
-                for (int i = 0; i < part2; ++i)
-                {
-                    const float a = lo.processSample (in[i]), b2 = hi.processSample (in[i]);
-                    (void) a; (void) b2;
-                    const float ta = lo.processSample (fen[i]), tb = hi.processSample (fen[i]);
-                    lp[0] += 0; lp[1] += 0; band += tb - ta;
-                    ene[k] += (double) in[i] * in[i];
-                    enf[k] += (double) (tb - ta) * (tb - ta);
-                }
-                (void) band;
-                const float g = (float) std::sqrt ((ene[k] + 1.0e-12) / (enf[k] + 1.0e-12));
-                gBand[k].store (juce::jlimit (0.3f, 3.0f, g));
-            }
+            juce::ignoreUnused (loud);
+            bassMakeup.store (juce::jlimit (0.05f, 6.0f, (float) (0.15 / std::sqrt (q / part + 1.0e-9))));
+            bassThr = juce::jlimit (0.02f, 1.0f, (float) std::sqrt (s / part) * 1.2f);
         }
 
         const juce::ScopedLock sl (getCallbackLock());
@@ -967,16 +975,18 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             beqF[b].reset();
         }
         loadBassCab();
-        // every low band is pushed to the same level, so one note is not louder than the next
-        for (int k = 0; k < numBassLow; ++k)
-            gBand[k].store (juce::jlimit (0.3f, 3.0f, gBand[k].load()));
     }
 
     const std::vector<float>& stemsBass() const { return refBFull; }
 
+    juce::AudioBuffer<float> bassCabIr (int type, double& sr)
+    {
+        if (type == 3 && userIr.getNumSamples() > 0) { sr = userIrRate; return userIr; }
+        sr = rate; return builtInBassCab (juce::jlimit (0, 2, type), rate);
+    }
     void loadBassCab()
     {
-        double sr; auto ir = cabIr (bCab, sr);
+        double sr; auto ir = bassCabIr (bCab, sr);
         using C = juce::dsp::Convolution;
         bassCab.loadImpulseResponse (std::move (ir), sr, C::Stereo::no, C::Trim::no, C::Normalise::no);
     }
@@ -989,23 +999,24 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         const float aCoef = std::exp (float (-1.0 / (juce::jmax (1.0f, bAttack.load()) * 0.001 * rate)));
         const float rCoef = std::exp (float (-1.0 / (juce::jmax (1.0f, bRelease.load()) * 0.001 * rate)));
         const float slope = 1.0f - 1.0f / juce::jmax (1.0f, bRatio.load());
-        const float thr = bassLoud * 0.7f;
+        const float thr = bassThr;
 
         if ((int) bassMix.size() < n) bassMix.assign ((size_t) n, 0.0f);
         std::fill (bassMix.begin(), bassMix.begin() + n, 0.0f);
 
-        for (int k = 0; k < numBassLow; ++k)
-            for (int i = 0; i < n; ++i)
+        for (int i = 0; i < n; ++i)
+        {
+            const float lo = compLow[0].processSample (y[i]);     // below 90 Hz
+            const float lm = compLow[1].processSample (y[i]);     // below 220 Hz
+            const float band[numBassLow] = { lo, lm - lo, y[i] - lm };
+            for (int k = 0; k < numBassLow; ++k)
             {
-                const float lo = compLow[k].processSample (y[i]);
-                const float hi = compBand[k].processSample (y[i]);
-                const float band = k == 0 ? lo : (k == numBassLow - 1 ? y[i] - lo : lo - hi);
-                const float a = std::abs (band);
+                const float a = std::abs (band[k]);
                 envBand[k] = a > envBand[k] ? a + aCoef * (envBand[k] - a) : a + rCoef * (envBand[k] - a);
                 const float over = envBand[k] / juce::jmax (1.0e-6f, thr);
-                const float red = over > 1.0f ? std::pow (over, -slope) : 1.0f;
-                bassMix[(size_t) i] += band * red * gBand[k];
+                bassMix[(size_t) i] += band[k] * (over > 1.0f ? std::pow (over, -slope) : 1.0f);
             }
+        }
 
         for (int i = 0; i < n; ++i) y[i] = bassMix[(size_t) i];
     }
@@ -1027,7 +1038,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     {
         rate = sr;
         const juce::dsp::ProcessSpec spec { sr, (juce::uint32) block, 1 };
-        guitarEq.prepare (spec); bassEq.prepare (spec); octaver.prepare (sr); octBass.prepare (sr);
+        guitarEq.prepare (spec); bassEq.prepare (spec); bassCab.prepare (spec) ; octaver.prepare (sr); octBass.prepare (sr);
         bass.setSize (1, block);
         gateBuf.assign ((size_t) block, 1.0f); tight.set (tightKnob, boostKnob, sr); tight.boost.reset();
         os.initProcessing ((size_t) block); os.reset();
@@ -1057,17 +1068,16 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             beqF[b].reset();
         }
         // band split for the compressor: the differences of two lowpasses, so the bands sum up again
-        for (int k = 0; k < numBassLow; ++k)
+        for (int k = 0; k < 2; ++k)
         {
-            compLow[k].coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowPass (sr, bassCross[juce::jmin (k, numBassLow - 2)], 0.7f));
-            compBand[k].coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowPass (sr, bassCross[k], 0.7f));
-            compLow[k].reset(); compBand[k].reset();
-            gBand[k] = 1.0f; envBand[k] = 0.0f;
+            compLow[k].coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowPass (sr, (float) bassCross[k], 0.7f));
+            compLow[k].reset();
         }
+        for (auto& v : envBand) v = 0.0f;
         bassResF[0].coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowShelf (sr, bassRes[0], 0.7f, 2.5f)); bassResF[0].reset();
         bassResF[1].coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowShelf (sr, bassRes[2], 0.7f, 2.5f)); bassResF[1].reset();
         delayLine.assign ((size_t) (sr * 0.018), 0.0f); delayPos = 0;   // 18 ms for the doubled side
-        build();
+        build(); loadBassCab();
     }
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout& l) const override
@@ -1118,10 +1128,22 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         }
         buffer.applyGain (0, 0, n, makeup);
         juce::FloatVectorOperations::multiply (x, gateBuf.data(), n);
+        juce::FloatVectorOperations::multiply (y, gateBuf.data(), n);
         if (ready)
         {
             bassRig (y, n);
+            for (int k = 0; k < 3; ++k)
+            {
+                *bassTone[k].coefficients = toneCoeffs (k, rate, bTone[k].load());
+                for (int i = 0; i < n; ++i) y[i] = bassTone[k].processSample (y[i]);
+            }
+            for (int b = 0; b < numBassEq; ++b)
+            {
+                *beqF[b].coefficients = bassEqCoeffs (b, beq[b], rate);
+                for (int i = 0; i < n; ++i) y[i] = beqF[b].processSample (y[i]);
+            }
             bassCab.process (juce::dsp::ProcessContextReplacing<float> (bb));
+            bass.applyGain (0, 0, n, bassMakeup);
         }
         const bool stereo = buffer.getNumChannels() > 1;
         const float gv = (bassOn && bassSolo) ? 0.0f : guitarGain.load(), bv = bassOn ? bassGain.load() : 0.0f;
@@ -1171,6 +1193,9 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             s.writeDouble (cloneRate); s.write (ir.data(), N * sizeof (float));
         }
         s.writeFloat (tightKnob); s.writeFloat (boostKnob); s.writeFloat (gateDb);
+        s.writeFloat (bassDrive); s.writeInt (bCab); s.writeFloat (bassMakeup); s.writeFloat (trimBass); s.writeFloat (bassThr);
+        for (auto& v : bTone) s.writeFloat (v);
+        for (auto& b : beq) { s.writeFloat (b.freq); s.writeFloat (b.q); s.writeFloat (b.gain); }
     }
     void setStateInformation (const void* data, int size) override
     {
@@ -1205,6 +1230,13 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         if (! s.isExhausted())
         {
             tightKnob = s.readFloat(); boostKnob = s.readFloat(); gateDb = s.readFloat();
+        }
+        if (! s.isExhausted())
+        {
+            bassDrive = s.readFloat(); bCab = s.readInt(); bassMakeup = s.readFloat(); trimBass = s.readFloat(); bassThr = s.readFloat();
+            for (auto& v : bTone) v = s.readFloat();
+            for (auto& b : beq) { b.freq = s.readFloat(); b.q = s.readFloat(); b.gain = s.readFloat(); }
+            loadBassCab();
         }
         build();
     }
@@ -1398,7 +1430,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         bRat.setRange (1.0, 10.0, 0.1); bRat.setValue (p.bRatio, juce::dontSendNotification);
         bRat.onValueChange = [this] { p.bRatio = (float) bRat.getValue(); };
         bRatL.setText ("Ratio", juce::dontSendNotification);
-        bCabBox.addItemList ({ "Bass Cab: 4x12 Modern", "Bass Cab: 4x12 Vintage", "Bass Cab: 2x12 Offen", "Bass Cab: Eigene IR" }, 1);
+        bCabBox.addItemList ({ "Bass Cab: Modern", "Bass Cab: Vintage", "Bass Cab: Warm", "Bass Cab: Eigene IR" }, 1);
         bCabBox.setSelectedId (p.bCab + 1, juce::dontSendNotification);
         bCabBox.onChange = [this] { p.bCab = bCabBox.getSelectedId() - 1; p.loadBassCab(); };
         addAndMakeVisible (bDrive); addAndMakeVisible (bDriveL);
