@@ -163,13 +163,32 @@ static juce::AudioBuffer<float> builtInBassCab (int type, double sr)
     return minPhase (mag);
 }
 
-static float bassPre (float x, float drive)   // solid state preamp, keeps the low end under control
+// bass preamp: two tube stages, weight below 85 Hz and bite around 800 Hz for modern punch
+struct BassPreamp
 {
-    const float g = 1.0f + drive * 4.0f;
-    float v = std::tanh (x * g) / std::sqrt (g);
-    v += 0.25f * std::tanh (v * 2.5f);          // a little more growl around the mids
-    return v * 0.8f;
-}
+    juce::dsp::IIR::Filter<float> lowCut, lowShelf, bite;
+
+    void prepare (double sr)
+    {
+        lowCut.coefficients   = new juce::dsp::IIR::Coefficients<float> (Shelf::makeHighPass (sr, 32.0f, 0.7f));
+        lowShelf.coefficients = new juce::dsp::IIR::Coefficients<float> (Shelf::makeLowShelf (sr, 85.0f, 0.7f, 1.5f));
+        bite.coefficients     = new juce::dsp::IIR::Coefficients<float> (Shelf::makePeakFilter (sr, 800.0f, 1.2f, 1.4f));
+        reset();
+    }
+
+    void reset() { lowCut.reset(); lowShelf.reset(); bite.reset(); }
+
+    float process (float x, float drive)
+    {
+        float v = lowCut.processSample (x);
+        v = lowShelf.processSample (v);
+        v *= 1.0f + drive * 1.5f;
+        v = std::tanh (v);
+        v = bite.processSample (v);
+        v = std::tanh (v * (1.0f + drive * 1.5f));
+        return v * 0.9f;
+    }
+};
 
 static float preamp (float x, float gain)   // two tube-like stages
 {
@@ -332,7 +351,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     Spec refG, refB, newG, newB; std::vector<float> newBb; BandSet bassBands;
     double refRate = 44100, rate = 44100, diRate = 44100;
     juce::dsp::Convolution guitarEq, bassEq;
-    Octaver octaver, octBass; Tight tight; float envelope = 0;
+    Octaver octaver, octBass; Tight tight; BassPreamp bassPre; float envelope = 0;
     std::atomic<float> tightKnob { 3.3f }, boostKnob { 0.0f }, gateDb { -80.0f };
     float gateEnv = 0, gateGain = 1; std::vector<float> gateBuf;
     std::atomic<float> low { 5 }, mid { 5 }, treble { 5 }, trimIn { 1 }, makeup { 0.3f };
@@ -994,7 +1013,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     // ------------------------------------------------ bass rig in the audio thread
     void bassRig (float* y, int n)
     {
-        for (int i = 0; i < n; ++i) y[i] = bassPre (y[i] * trimBass, bassDrive);
+        for (int i = 0; i < n; ++i) y[i] = bassPre.process (y[i] * trimBass, bassDrive);
 
         const float aCoef = std::exp (float (-1.0 / (juce::jmax (1.0f, bAttack.load()) * 0.001 * rate)));
         const float rCoef = std::exp (float (-1.0 / (juce::jmax (1.0f, bRelease.load()) * 0.001 * rate)));
@@ -1039,6 +1058,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         rate = sr;
         const juce::dsp::ProcessSpec spec { sr, (juce::uint32) block, 1 };
         guitarEq.prepare (spec); bassEq.prepare (spec); bassCab.prepare (spec) ; octaver.prepare (sr); octBass.prepare (sr);
+        bassPre.prepare (sr);
         bass.setSize (1, block);
         gateBuf.assign ((size_t) block, 1.0f); tight.set (tightKnob, boostKnob, sr); tight.boost.reset();
         os.initProcessing ((size_t) block); os.reset();
