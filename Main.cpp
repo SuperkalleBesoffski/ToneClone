@@ -31,13 +31,22 @@ static float saturate (float x, float drive)
     return std::tanh (x * g) / std::sqrt (g);
 }
 
-struct Tight   // 120 Hz high-pass before the distortion keeps the low end defined
+struct Tight   // in front of the distortion: adjustable low cut and mid boost
 {
-    float lp = 0;
+    float lp = 0, w = 750.0f;
+    juce::dsp::IIR::Filter<float> boost;
+    void set (float tightKnob, float boostKnob, double sr)   // knobs 0..10; 3.3 is about 120 Hz
+    {
+        w = float (juce::MathConstants<double>::twoPi * 60.0 * std::pow (2.0, tightKnob / 3.3));
+        const auto c = juce::dsp::IIR::ArrayCoefficients<float>::makePeakFilter (sr, 800.0f, 0.7f,
+                           juce::Decibels::decibelsToGain (boostKnob * 1.2f));
+        if (boost.coefficients->coefficients.size() != 5) boost.coefficients = new juce::dsp::IIR::Coefficients<float> (c);
+        else *boost.coefficients = c;
+    }
     float process (float x, double sr)
     {
-        lp += (1.0f - std::exp (float (-750.0 / sr))) * (x - lp);
-        return x - lp;
+        lp += (1.0f - std::exp (float (-w / sr))) * (x - lp);
+        return boost.processSample (x - lp);
     }
 };
 
@@ -271,6 +280,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
     double refRate = 44100, rate = 44100, diRate = 44100;
     juce::dsp::Convolution guitarEq, bassEq;
     Octaver octaver, octBass; Tight tight; float envelope = 0;
+    std::atomic<float> tightKnob { 3.3f }, boostKnob { 0.0f }, gateDb { -80.0f };
+    float gateEnv = 0, gateGain = 1; std::vector<float> gateBuf;
     std::atomic<float> low { 5 }, mid { 5 }, treble { 5 }, trimIn { 1 }, makeup { 0.3f };
     std::atomic<int> cab { 0 }; float refCrest = 12;
     juce::AudioBuffer<float> userIr; double userIrRate = 44100; juce::String userIrPath;
@@ -467,7 +478,30 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         if (cnt < N) return say ("DI zu leise: Eingangspegel pruefen, dann neu lernen.");
         trimIn.store (juce::jlimit (0.2f, 40.0f, 0.125f / (float) std::sqrt (e / cnt)));
         int start = 0; while (start < len - N && std::abs (di[start]) < 0.02f) ++start;
+        {
+            std::vector<float> levels;
+            for (int p = 0; p + 1024 <= len; p += 1024)
+            {
+                double q = 0; for (int i = p; i < p + 1024; ++i) q += di[i] * di[i];
+                levels.push_back ((float) juce::Decibels::gainToDecibels (std::sqrt (q / 1024.0), -100.0));
+            }
+            std::sort (levels.begin(), levels.end());
+            gateDb = juce::jlimit (-75.0f, -48.0f, levels[levels.size() / 20] + 8.0f);
+        }
         const int part = juce::jmin (len - start, (int) (diRate * 3));
+
+        // rough estimate of the pedal in front of the amp, from the shape of the song's guitar
+        {
+            auto db = [this] (double lo, double hi)
+            {
+                const int a = int (lo * N / refRate), b = int (hi * N / refRate);
+                double e = 0; for (int i = a; i <= b; ++i) e += refG[i];
+                return (float) (10.0 * std::log10 (e / (b - a + 1) + 1.0e-12));
+            };
+            const float body = db (200, 500);
+            tightKnob = juce::jlimit (1.5f, 7.0f, 3.3f - (db (70, 140) - body + 3.0f) * 0.35f);   // little low end = tight
+            boostKnob = juce::jlimit (0.0f, 7.0f, 3.0f + (db (600, 1200) - 0.5f * (body + db (1800, 3500))) * 0.5f);
+        }
 
         const Spec target = bands (refG, refRate);
         Spec basis[3], cabs[4]; juce::AudioBuffer<float> irs[5];
@@ -497,7 +531,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         std::vector<float> out ((size_t) len);
         for (float g = 0.04f; g < 1.0f; g += 0.08f)
         {
-            Tight hp;
+            Tight hp; hp.set (tightKnob, boostKnob, diRate);
             for (int i = 0; i < len; ++i) out[i] = preamp (hp.process (di[i], diRate) * trimIn, g);
             const Spec pre = bands (spectrum (out.data(), len), diRate);
             for (int c = 0; c < numCabs; ++c)
@@ -544,7 +578,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
             }
         }
         {
-            Tight hp;
+            Tight hp; hp.set (tightKnob, boostKnob, diRate);
             juce::dsp::IIR::Filter<float> stack[3];
             const float knob[3] = { pickLow, pickMid, pickTreble };
             for (int k = 0; k < 3; ++k)
@@ -597,7 +631,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         }
 
         {
-            Tight hp;
+            Tight hp; hp.set (tightKnob, boostKnob, diRate);
             juce::dsp::IIR::Filter<float> stack[3];
             const float knob[3] = { pickLow, pickMid, pickTreble };
             for (int k = 0; k < 3; ++k)
@@ -676,7 +710,8 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         const int part = juce::jmin (len, (int) (diRate * 3));
         std::vector<float> y ((size_t) part, 0.0f);
         std::vector<float> tmp ((size_t) part);
-        for (int i = 0; i < part; ++i) tmp[i] = tight.process (di[i], diRate) * trimIn;
+        Tight front; front.set (tightKnob, boostKnob, diRate);
+        for (int i = 0; i < part; ++i) tmp[i] = front.process (di[i], diRate) * trimIn;
         juce::dsp::Oversampling<float> osp (1, 2, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR);
         osp.initProcessing ((size_t) part);
         {
@@ -994,6 +1029,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         const juce::dsp::ProcessSpec spec { sr, (juce::uint32) block, 1 };
         guitarEq.prepare (spec); bassEq.prepare (spec); octaver.prepare (sr); octBass.prepare (sr);
         bass.setSize (1, block);
+        gateBuf.assign ((size_t) block, 1.0f); tight.set (tightKnob, boostKnob, sr); tight.boost.reset();
         os.initProcessing ((size_t) block); os.reset();
         for (int k = 0; k < 3; ++k)
         {
@@ -1047,10 +1083,18 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         const int n = juce::jmin (buffer.getNumSamples(), bass.getNumSamples());
         auto* x = buffer.getWritePointer (0);   // guitar DI = left / mono input
         auto* y = bass.getWritePointer (0);
+        tight.set (tightKnob, boostKnob, rate);
+        const float gateAt = gateDb > -79.5f ? juce::Decibels::decibelsToGain (gateDb.load()) : 0.0f;
+        const float hold = std::exp (float (-1.0 / (0.05 * rate))), open = 1.0f - std::exp (float (-1.0 / (0.001 * rate))),
+                    close = 1.0f - std::exp (float (-1.0 / (0.06 * rate)));
         for (int i = 0; i < n; ++i)
         {
             if (learning && captured < (int) di.size()) di[(size_t) captured++] = x[i];
             y[i] = octBass.process (x[i]);   // one octave down, before the bass rig
+            gateEnv = juce::jmax (std::abs (x[i]), gateEnv * hold);
+            const float want = gateEnv > (gateGain > 0.5f ? gateAt * 0.7f : gateAt) ? 1.0f : 0.0f;
+            gateGain += (want - gateGain) * (want > gateGain ? open : close);
+            gateBuf[(size_t) i] = gateAt > 0 ? gateGain : 1.0f;
             x[i] = tight.process (x[i], rate) * trimIn;
         }
         juce::dsp::AudioBlock<float> gb (&x, 1, (size_t) n), bb (&y, 1, (size_t) n);
@@ -1073,6 +1117,7 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
                 for (int b = 0; b < numEq; ++b) x[i] = eqF[b].processSample (x[i]);
         }
         buffer.applyGain (0, 0, n, makeup);
+        juce::FloatVectorOperations::multiply (x, gateBuf.data(), n);
         if (ready)
         {
             bassRig (y, n);
@@ -1120,7 +1165,12 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         for (int b = 0; b < numEq; ++b) { s.writeFloat (eq[b].type); s.writeFloat (eq[b].freq); s.writeFloat (eq[b].q); s.writeFloat (eq[b].gain); }
         s.writeBool (eqActive); s.writeBool (eqOn);
         for (auto& b : eq) s.writeFloat (b.clone);
-        if (cloneIr.getNumSamples() == N) { s.writeDouble (cloneRate); s.write (cloneIr.getReadPointer (0), N * sizeof (float)); }
+        {
+            std::vector<float> ir (N, 0.0f);
+            if (cloneIr.getNumSamples() == N) std::copy_n (cloneIr.getReadPointer (0), N, ir.begin());
+            s.writeDouble (cloneRate); s.write (ir.data(), N * sizeof (float));
+        }
+        s.writeFloat (tightKnob); s.writeFloat (boostKnob); s.writeFloat (gateDb);
     }
     void setStateInformation (const void* data, int size) override
     {
@@ -1150,6 +1200,11 @@ struct ToneClone : juce::AudioProcessor, juce::Thread, juce::AsyncUpdater
         {
             cloneRate = s.readDouble(); cloneIr.setSize (1, N);
             s.read (cloneIr.getWritePointer (0), N * (int) sizeof (float));
+            if (cloneIr.getMagnitude (0, N) == 0.0f) cloneIr.setSize (0, 0);
+        }
+        if (! s.isExhausted())
+        {
+            tightKnob = s.readFloat(); boostKnob = s.readFloat(); gateDb = s.readFloat();
         }
         build();
     }
@@ -1176,6 +1231,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
     juce::Slider bDrive, bToneS[3], bAtt, bRel, bRat; juce::Label bDriveL, bToneL[3], bAttL, bRelL, bRatL;
     juce::ComboBox bCabBox;
     juce::Slider s[8]; juce::Label l[8], status;
+    juce::Slider fx[3]; juce::Label fxL[3];
     float eGain[numEq] = {};   // last manual values, kept for the on/off switch
     juce::ComboBox cabBox; juce::TextButton irButton { "Eigene IR laden" };
     // integrated EQ: 5 bands, each with a type box, frequency, Q and gain, plus a master switch
@@ -1199,6 +1255,17 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
             s[i].onValueChange = [this, i, v] { *v = (float) s[i].getValue(); };
             l[i].setText (names[i], juce::dontSendNotification);
             addAndMakeVisible (s[i]); addAndMakeVisible (l[i]);
+        }
+        std::atomic<float>* front[] = { &p.tightKnob, &p.boostKnob, &p.gateDb };
+        const char* frontNames[] = { "Tight", "Mid-Boost", "Gate dB" };
+        for (int i = 0; i < 3; ++i)
+        {
+            auto* v = front[i];
+            fx[i].setRange (i == 2 ? -80.0 : 0.0, i == 2 ? -30.0 : 10.0, 0.1);
+            fx[i].setValue (v->load(), juce::dontSendNotification);
+            fx[i].onValueChange = [this, i, v] { *v = (float) fx[i].getValue(); };
+            fxL[i].setText (frontNames[i], juce::dontSendNotification);
+            addAndMakeVisible (fx[i]); addAndMakeVisible (fxL[i]);
         }
         wide.setToggleState (p.wide, juce::dontSendNotification);
         s[3].setEnabled (! p.wide);
@@ -1343,7 +1410,7 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         for (auto* c : std::initializer_list<juce::Component*> { &load, &learn, &bass, &status }) addAndMakeVisible (c);
         if (p.learning) learn.setButtonText ("2. DI lernen: Stopp");
         status.setMinimumHorizontalScale (0.7f);
-        setSize (1100, 590);
+        setSize (1100, 630);
         startTimerHz (5);
     }
     void timerCallback() override
@@ -1355,6 +1422,8 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
             const float v[] = { p.drive, p.low, p.mid, p.treble };
             const int at[] = { 0, 5, 6, 7 };
             for (int i = 0; i < 4; ++i) if (! s[at[i]].isMouseButtonDown()) s[at[i]].setValue (v[i], juce::dontSendNotification);
+            const float front[] = { p.tightKnob, p.boostKnob, p.gateDb };
+            for (int i = 0; i < 3; ++i) if (! fx[i].isMouseButtonDown()) fx[i].setValue (front[i], juce::dontSendNotification);
             cabBox.setItemEnabled (5, p.cloneIr.getNumSamples() > 0);
             cabBox.setSelectedId (p.cab + 1, juce::dontSendNotification);
             if (p.eqActive)
@@ -1398,7 +1467,8 @@ struct Editor : juce::AudioProcessorEditor, juce::Timer
         { auto r = cut (left); cabBox.setBounds (r.removeFromLeft (r.getWidth() / 2)); irButton.setBounds (r); }
         for (int i : { 0, 5, 6, 7, 1, 2, 3, 4 }) { auto r = cut (left); l[i].setBounds (r.removeFromLeft (100)); s[i].setBounds (r); }
 
-        // right column: bass rig and EQ
+        // right column: guitar front end, bass rig and EQ
+        for (int i = 0; i < 3; ++i) { auto r = cut (a); fxL[i].setBounds (r.removeFromLeft (100)); fx[i].setBounds (r); }
         { auto r = cut (a); bDriveL.setBounds (r.removeFromLeft (100)); bDrive.setBounds (r.removeFromLeft (200)); bCabBox.setBounds (r); }
         for (int k = 0; k < 3; ++k) { auto r = cut (a); bToneL[k].setBounds (r.removeFromLeft (100)); bToneS[k].setBounds (r); }
         { auto r = cut (a); const int w = r.getWidth() / 3;
